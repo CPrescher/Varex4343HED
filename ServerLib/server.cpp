@@ -130,14 +130,19 @@ SOCKET create_client_socket(addrinfo* server_info)
 				tv.tv_usec = 0;
 
 				int sel = select(0, nullptr, &writefds, &exceptfds, &tv);
-				if (sel > 0 && FD_ISSET(s, &writefds)) {
+				if (sel > 0) {
 					int so_error = 0;
 					socklen_t so_len = sizeof(so_error);
-					if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) == 0 && so_error == 0) {
-						connected = true;
+					if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) == 0) {
+						if (FD_ISSET(s, &writefds) && !FD_ISSET(s, &exceptfds) && so_error == 0) {
+							connected = true;
+						}
+						else {
+							last_err = so_error;
+						}
 					}
 					else {
-						last_err = so_error;
+						last_err = WSAGetLastError();
 					}
 				}
 				else if (sel == 0) {

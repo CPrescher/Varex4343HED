@@ -239,12 +239,12 @@ namespace varex {
 			frame_queue_.clear();
 			acq_generation_.fetch_add(1, std::memory_order_release);
 		}
-		buff_ind = 0;
+		buff_ind.store(0, std::memory_order_release);
 		// Sync baseline to the next train tick (bounded wait so offline COM port won't hang).
 		// Only advance last_frame_train_id_ forward so a rapid stop/start can never duplicate a train ID.
 		int64_t start_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
 		int64_t synced_tid = start_tid;
-		for (int waited_ms = 0; waited_ms < 250; ++waited_ms) {
+		for (int waited_ms = 0; waited_ms < 350; ++waited_ms) {
 			synced_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
 			if (synced_tid > 0 && synced_tid != start_tid) {
 				break;
@@ -253,6 +253,7 @@ namespace varex {
 		}
 		if (synced_tid > 1) {
 			int64_t baseline = synced_tid - 1;
+			std::lock_guard<std::mutex> qlock(queue_mutex_);
 			if (baseline > last_frame_train_id_) {
 				last_frame_train_id_ = baseline;
 			}
@@ -321,10 +322,12 @@ namespace varex {
 	}
 
 	void Detector::increment_buffer_index() {
-		buff_ind++;
-		if (buff_ind >= buff_frames) {
-			buff_ind = 0;
+		uint16_t cur = buff_ind.load(std::memory_order_relaxed);
+		cur++;
+		if (buff_frames == 0 || cur >= buff_frames) {
+			cur = 0;
 		}
+		buff_ind.store(cur, std::memory_order_release);
 	}
 
 	int64_t Detector::next_frame_seq() {
@@ -343,10 +346,11 @@ namespace varex {
 		// guarantees strictly increasing, unique train IDs per frame so Karabo never
 		// silently drops a frame due to a duplicate train ID, while snapping back to
 		// exact (current_train_id - 1) whenever serial is on time or after a gap.
-		if (current_train_id <= 0 && last_frame_train_id_ <= 0) {
+		std::lock_guard<std::mutex> qlock(queue_mutex_);
+		if (last_frame_train_id_ <= 0 && current_train_id <= 1) {
 			return 0;
 		}
-		int64_t desired_tid = (current_train_id > 0) ? (current_train_id - 1) : 0;
+		int64_t desired_tid = (current_train_id > 1) ? (current_train_id - 1) : 0;
 		int64_t frame_tid = (last_frame_train_id_ > 0 && desired_tid <= last_frame_train_id_)
 			? (last_frame_train_id_ + 1)
 			: desired_tid;
@@ -537,6 +541,13 @@ namespace varex {
 				continue;
 			}
 
+			if (job.train_id <= 0) {
+				if (job.frame_seq % 10 == 1) {
+					PLOGW << "Det " << id << " waiting for valid TrainID from COM port; skipping frame " << job.frame_seq;
+				}
+				continue;
+			}
+
 			if (job.train_id % 10 == 0) {
 				PLOGI
 					<< "Det " << id
@@ -595,7 +606,7 @@ namespace varex {
 
 		// In XISL HIS_SEQ_CONTINUOUS mode, dwActFrame is the 1-based ring-buffer slot (1..buff_frames)
 		// while dwSecFrame is the monotonic total frame count.
-		uint16_t slot = detector->buff_ind;
+		uint16_t slot = detector->buff_ind.load(std::memory_order_acquire);
 		if (detector->buff_frames > 0) {
 			if (act_ret == HIS_ALL_OK && dwActFrame > 0) {
 				slot = static_cast<uint16_t>((dwActFrame - 1) % detector->buff_frames);
@@ -603,7 +614,7 @@ namespace varex {
 			else if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
 				slot = static_cast<uint16_t>((dwSecFrame - 1) % detector->buff_frames);
 			}
-			detector->buff_ind = static_cast<uint16_t>((slot + 1) % detector->buff_frames);
+			detector->buff_ind.store(static_cast<uint16_t>((slot + 1) % detector->buff_frames), std::memory_order_release);
 		}
 
 		FrameJob job;

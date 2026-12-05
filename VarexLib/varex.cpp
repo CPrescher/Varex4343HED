@@ -122,7 +122,7 @@ namespace varex {
 		  stop_sender_(false),
 		  frame_count_(0),
 		  acq_generation_(0),
-		  prev_train_id_(0)
+		  last_frame_train_id_(0)
 	{
 	}
 
@@ -240,7 +240,8 @@ namespace varex {
 			acq_generation_.fetch_add(1, std::memory_order_release);
 		}
 		buff_ind = 0;
-		// Sync prev_train_id_ to the next train tick (bounded wait so offline COM port won't hang)
+		// Sync baseline to the next train tick (bounded wait so offline COM port won't hang).
+		// Only advance last_frame_train_id_ forward so a rapid stop/start can never duplicate a train ID.
 		int64_t start_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
 		int64_t synced_tid = start_tid;
 		for (int waited_ms = 0; waited_ms < 250; ++waited_ms) {
@@ -250,7 +251,12 @@ namespace varex {
 			}
 			Sleep(1);
 		}
-		prev_train_id_ = synced_tid;
+		if (synced_tid > 1) {
+			int64_t baseline = synced_tid - 1;
+			if (baseline > last_frame_train_id_) {
+				last_frame_train_id_ = baseline;
+			}
+		}
 
 		Acquisition_ResetFrameCnt(handle);
 		if (Acquisition_Acquire_Image(handle, buff_frames, 0, HIS_SEQ_CONTINUOUS, NULL, NULL, NULL) == HIS_ALL_OK) {
@@ -331,33 +337,20 @@ namespace varex {
 
 	int64_t Detector::resolve_frame_train_id(int64_t current_train_id) {
 		// At 10 Hz external trigger with 100 ms exposure, the frame delivered in
-		// frame_callback was exposed on the previous train (current_train_id - 1).
-		// Using prev_train_id_ preserves exact beamline alignment while handling
-		// serial-arrival jitter and automatic resync after any dropped frames.
-		if (current_train_id <= 0) {
-			prev_train_id_ = 0;
+		// frame_callback was exposed on (current_train_id - 1).
+		// Serial train-ID packets can be delayed by USB/OS latency, never early.
+		// Enforcing frame_tid = max(current_train_id - 1, last_frame_train_id_ + 1)
+		// guarantees strictly increasing, unique train IDs per frame so Karabo never
+		// silently drops a frame due to a duplicate train ID, while snapping back to
+		// exact (current_train_id - 1) whenever serial is on time or after a gap.
+		if (current_train_id <= 0 && last_frame_train_id_ <= 0) {
 			return 0;
 		}
-		int64_t frame_tid = 0;
-		if (prev_train_id_ <= 0) {
-			frame_tid = current_train_id - 1;
-			prev_train_id_ = current_train_id;
-		}
-		else if (current_train_id == prev_train_id_ + 1) {
-			// Steady 10 Hz: normal 1-train advance
-			frame_tid = prev_train_id_;
-			prev_train_id_ = current_train_id;
-		}
-		else if (current_train_id == prev_train_id_) {
-			// Callback arrived slightly before the next serial train tick
-			frame_tid = prev_train_id_;
-			prev_train_id_ = prev_train_id_ + 1;
-		}
-		else {
-			// Gap (dropped frames) or train counter jump: resync to current - 1
-			frame_tid = current_train_id - 1;
-			prev_train_id_ = current_train_id;
-		}
+		int64_t desired_tid = (current_train_id > 0) ? (current_train_id - 1) : 0;
+		int64_t frame_tid = (last_frame_train_id_ > 0 && desired_tid <= last_frame_train_id_)
+			? (last_frame_train_id_ + 1)
+			: desired_tid;
+		last_frame_train_id_ = frame_tid;
 		return frame_tid;
 	}
 

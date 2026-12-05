@@ -104,7 +104,7 @@ SOCKET create_client_socket(addrinfo* server_info)
 		BOOL keepalive = TRUE;
 		setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
 
-		int sndbuf = 4 * 1024 * 1024; // 4 MB send buffer for high-throughput 16.6 MB frames
+		int sndbuf = 2880 * 2880 * 2 + 1024; // ~16.6 MB: holds one full Varex frame in the OS send buffer
 		setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
 
 		DWORD send_timeout_ms = 5000;

@@ -93,6 +93,7 @@ namespace varex {
 
 		int64_t next_frame_seq();
 		uint64_t current_acq_gen() const;
+		int64_t resolve_frame_train_id(int64_t current_train_id);
 
 	private:
 		void sender_loop();
@@ -122,6 +123,7 @@ namespace varex {
 
 		std::atomic<int64_t> frame_count_;
 		std::atomic<uint64_t> acq_generation_;
+		int64_t prev_train_id_;
 	};
 
 	std::vector<std::unique_ptr<Detector>> get_detectors(bool reconnect_per_frame = false);

@@ -123,7 +123,7 @@ namespace varex {
 
 		std::atomic<int64_t> frame_count_;
 		std::atomic<uint64_t> acq_generation_;
-		int64_t prev_train_id_;
+		int64_t last_frame_train_id_;
 	};
 
 	std::vector<std::unique_ptr<Detector>> get_detectors(bool reconnect_per_frame = false);

@@ -54,9 +54,6 @@ SOCKET start_listening(addrinfo* server_info)
 		throw std::runtime_error("Could not create listening socket! WSA error: " + std::to_string(WSAGetLastError()));
 	}
 
-	BOOL reuse = TRUE;
-	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-
 	if (bind(s, server_info->ai_addr, static_cast<int>(server_info->ai_addrlen)) == SOCKET_ERROR) {
 		int err = WSAGetLastError();
 		closesocket(s);
@@ -93,30 +90,80 @@ SOCKET connect_to_server(const char* address, const char* port)
 
 SOCKET create_client_socket(addrinfo* server_info)
 {
-	SOCKET s = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
-	if (s == INVALID_SOCKET) {
-		throw std::runtime_error("Could not create client socket! WSA error: " + std::to_string(WSAGetLastError()));
+	int last_err = 0;
+	for (addrinfo* p = server_info; p != nullptr; p = p->ai_next) {
+		SOCKET s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+		if (s == INVALID_SOCKET) {
+			last_err = WSAGetLastError();
+			continue;
+		}
+
+		BOOL nodelay = TRUE;
+		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+		BOOL keepalive = TRUE;
+		setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+
+		int sndbuf = 4 * 1024 * 1024; // 4 MB send buffer for high-throughput 16.6 MB frames
+		setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+
+		DWORD send_timeout_ms = 5000;
+		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
+
+		// Use non-blocking connect with a 3-second timeout so an unreachable target doesn't stall for ~21s
+		u_long nonblocking = 1;
+		ioctlsocket(s, FIONBIO, &nonblocking);
+
+		int ret = connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
+		bool connected = (ret == 0);
+		if (!connected) {
+			int err = WSAGetLastError();
+			if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
+				fd_set writefds;
+				fd_set exceptfds;
+				FD_ZERO(&writefds);
+				FD_ZERO(&exceptfds);
+				FD_SET(s, &writefds);
+				FD_SET(s, &exceptfds);
+				timeval tv;
+				tv.tv_sec = 3;
+				tv.tv_usec = 0;
+
+				int sel = select(0, nullptr, &writefds, &exceptfds, &tv);
+				if (sel > 0 && FD_ISSET(s, &writefds)) {
+					int so_error = 0;
+					socklen_t so_len = sizeof(so_error);
+					if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) == 0 && so_error == 0) {
+						connected = true;
+					}
+					else {
+						last_err = so_error;
+					}
+				}
+				else if (sel == 0) {
+					last_err = WSAETIMEDOUT;
+				}
+				else {
+					last_err = WSAGetLastError();
+				}
+			}
+			else {
+				last_err = err;
+			}
+		}
+
+		if (!connected) {
+			closesocket(s);
+			continue;
+		}
+
+		// Switch back to blocking mode for send_all() (bounded by SO_SNDTIMEO)
+		u_long blocking = 0;
+		ioctlsocket(s, FIONBIO, &blocking);
+		return s;
 	}
 
-	BOOL nodelay = TRUE;
-	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-
-	BOOL keepalive = TRUE;
-	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
-
-	int sndbuf = 4 * 1024 * 1024; // 4 MB send buffer for high-throughput 16.6 MB frames
-	setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
-
-	DWORD send_timeout_ms = 5000;
-	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
-
-	if (connect(s, server_info->ai_addr, static_cast<int>(server_info->ai_addrlen)) == SOCKET_ERROR) {
-		int err = WSAGetLastError();
-		closesocket(s);
-		throw std::runtime_error("Could not connect to server! WSA error: " + std::to_string(err));
-	}
-
-	return s;
+	throw std::runtime_error("Could not connect to server! WSA error: " + std::to_string(last_err));
 }
 
 SOCKET accept_client(SOCKET server_socket)

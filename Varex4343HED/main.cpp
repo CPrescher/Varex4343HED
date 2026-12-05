@@ -40,13 +40,28 @@ int main(int argc, char* argv[]) {
 		else if (arg == "--reconnect-per-frame") {
 			reconnect_per_frame = true;
 		}
-		else if (arg == "--port" && i + 1 < argc) {
+		else if (arg == "--port") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --port" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
 			control_port = argv[++i];
 		}
-		else if (arg == "--com" && i + 1 < argc) {
+		else if (arg == "--com") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --com" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
 			com_port = argv[++i];
 		}
-		else if (arg == "--log-level" && i + 1 < argc) {
+		else if (arg == "--log-level") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --log-level" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
 			std::string lvl = argv[++i];
 			if (lvl == "debug") {
 				log_level = plog::debug;
@@ -93,13 +108,18 @@ int main(int argc, char* argv[]) {
 		PLOGI << "Control server listening on 0.0.0.0:" << control_port;
 
 		while (true) {
+			SOCKET client_socket = INVALID_SOCKET;
 			try {
-				SOCKET client_socket = accept_client(entry_socket);
+				client_socket = accept_client(entry_socket);
 				std::thread t(handle_connection, client_socket, &detectors);
 				t.detach();
 			}
 			catch (const std::exception& ex) {
-				PLOGW << "Accept error: " << ex.what();
+				if (client_socket != INVALID_SOCKET) {
+					closesocket(client_socket);
+				}
+				PLOGW << "Accept/thread error: " << ex.what();
+				Sleep(100);
 			}
 		}
 	}

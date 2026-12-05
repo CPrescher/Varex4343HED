@@ -43,6 +43,8 @@ namespace varex {
 		if (Acquisition_GetNextSensor(desc_pos, &detector_handle) != HIS_ALL_OK) {
 			throw VarexException("Error accessing sensor.");
 		}
+		detector.id = static_cast<UINT>(index);
+		detector.handle = detector_handle;
 		Acquisition_GetHwHeaderInfoEx(detector_handle, &header_info, &header_info_ex);
 
 		int channel = 0;
@@ -67,14 +69,14 @@ namespace varex {
 			throw VarexException("Error requesting configuration of sensor.");
 		}
 
-		detector.id = static_cast<UINT>(index);
-		detector.handle = detector_handle;
 		detector.rows = static_cast<UINT16>(rows);
 		detector.columns = static_cast<UINT16>(columns);
 		detector.buff_frames = BUFFERSPERDET;
 		detector.acqbuffP = static_cast<PixelT*>(_aligned_malloc(BYTESPERBUFFER(&detector), BUFALIGNMENT));
-		if (detector.acqbuffP != nullptr) {
+		detector.send_bufP = static_cast<PixelT*>(_aligned_malloc(BYTESPERFRAME(&detector), BUFALIGNMENT));
+		if (detector.acqbuffP != nullptr && detector.send_bufP != nullptr) {
 			std::memset(detector.acqbuffP, 0, BYTESPERBUFFER(&detector));
+			std::memset(detector.send_bufP, 0, BYTESPERFRAME(&detector));
 		}
 		else {
 			throw VarexException("Unable to allocate acquisition buffer memory.");
@@ -100,6 +102,7 @@ namespace varex {
 		: handle(NULL),
 		  id(0),
 		  acqbuffP(nullptr),
+		  send_bufP(nullptr),
 		  liveframeP(nullptr),
 		  buff_frames(0),
 		  buff_ind(0),
@@ -117,16 +120,27 @@ namespace varex {
 		  target_generation_(0),
 		  dropped_overruns_(0),
 		  stop_sender_(false),
-		  frame_count_(0)
+		  frame_count_(0),
+		  acq_generation_(0)
 	{
 	}
 
 	Detector::~Detector() {
 		if (handle != NULL) {
 			Acquisition_Abort(handle);
+			Acquisition_SetCallbacksAndMessages(handle, NULL, 0, 0, NULL, NULL);
+			Acquisition_SetAcqData(handle, nullptr);
 		}
 		stop_sender_thread();
 		close_streaming_socket();
+		if (handle != NULL) {
+			Acquisition_Close(handle);
+			handle = NULL;
+		}
+		if (send_bufP != nullptr) {
+			_aligned_free(send_bufP);
+			send_bufP = nullptr;
+		}
 		if (acqbuffP != nullptr) {
 			_aligned_free(acqbuffP);
 			acqbuffP = nullptr;
@@ -144,7 +158,11 @@ namespace varex {
 
 	void Detector::set_exposure_time(uint32_t milli_seconds) {
 		std::lock_guard<std::mutex> lock(control_mutex_);
-		DWORD sync_time = milli_seconds * 1000; // set in microseconds
+		if (milli_seconds > 4294967U) {
+			PLOGW << "Exposure time " << milli_seconds << " ms exceeds 32-bit microsecond limit for Varex " << id;
+			return;
+		}
+		DWORD sync_time = static_cast<DWORD>(milli_seconds) * 1000U; // set in microseconds
 		if (Acquisition_SetTimerSync(handle, &sync_time) == HIS_ALL_OK) {
 			exposure_time = milli_seconds;
 			PLOGI << "Exposure time for Varex " << id << " set to: "
@@ -211,9 +229,14 @@ namespace varex {
 
 	void Detector::start_acquisition() {
 		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (state == AcquisitionState::Collecting) {
+			PLOGI << "Varex " << id << " is already collecting; ignoring duplicate start_acquisition";
+			return;
+		}
 		{
 			std::lock_guard<std::mutex> qlock(queue_mutex_);
 			frame_queue_.clear();
+			acq_generation_.fetch_add(1, std::memory_order_release);
 		}
 		buff_ind = 0;
 		Acquisition_ResetFrameCnt(handle);
@@ -286,12 +309,16 @@ namespace varex {
 	}
 
 	int64_t Detector::next_frame_seq() {
-		return ++frame_count_;
+		return frame_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+	}
+
+	uint64_t Detector::current_acq_gen() const {
+		return acq_generation_.load(std::memory_order_acquire);
 	}
 
 	void Detector::enqueue_frame(const FrameJob& job) {
-		// Keep at least 2 slots of headroom: 1 actively sent by sender_thread_, 1 next DMA write by XISL
-		const size_t max_queued = (buff_frames > 2) ? static_cast<size_t>(buff_frames - 2) : 1;
+		// Keep 4 slots of headroom between sender copy and XISL DMA writes
+		const size_t max_queued = (buff_frames > 4) ? static_cast<size_t>(buff_frames - 4) : 1;
 		{
 			std::lock_guard<std::mutex> qlock(queue_mutex_);
 			while (frame_queue_.size() >= max_queued) {
@@ -332,6 +359,7 @@ namespace varex {
 
 	bool Detector::transmit_frame(
 		const FrameJob& job,
+		const char* pixel_ptr,
 		const std::string& address,
 		const std::string& port,
 		bool reconnect_each_frame)
@@ -340,7 +368,6 @@ namespace varex {
 			return true;
 		}
 
-		const char* pixel_ptr = reinterpret_cast<const char*>(acqbuffP + static_cast<size_t>(job.buf_ind) * PIXELSPERFRAME(this));
 		const size_t image_bytes = static_cast<size_t>(BYTESPERFRAME(this));
 		const int64_t train_id = job.train_id;
 
@@ -349,15 +376,15 @@ namespace varex {
 			if (!ensure_connected(address, port)) {
 				return false;
 			}
-			if (!send_all(streaming_socket, reinterpret_cast<const char*>(&train_id), sizeof(train_id)) ||
-				!send_all(streaming_socket, pixel_ptr, image_bytes))
-			{
+			bool ok = send_all(streaming_socket, reinterpret_cast<const char*>(&train_id), sizeof(train_id))
+				&& send_all(streaming_socket, pixel_ptr, image_bytes);
+			if (!ok) {
 				PLOGW << "Det " << id << " failed sending frame for train_id " << train_id
 					<< " (WSA error " << WSAGetLastError() << ")";
-				close_streaming_socket();
-				return false;
 			}
-			return true;
+			// Close immediately so an EOF-delimited receiver gets the frame without waiting for the next one
+			close_streaming_socket();
+			return ok;
 		}
 
 		// Persistent TCP mode: detect if peer cleanly closed/reset socket since last frame
@@ -410,7 +437,7 @@ namespace varex {
 					return stop_sender_ || !frame_queue_.empty() || target_generation_ != last_generation;
 				});
 
-				if (stop_sender_ && frame_queue_.empty()) {
+				if (stop_sender_) {
 					break;
 				}
 
@@ -448,6 +475,30 @@ namespace varex {
 				continue;
 			}
 
+			// Copy frame out of the XISL DMA ring buffer into private send_bufP before blocking network I/O,
+			// checking before and after to guarantee XISL has not lapped this slot or restarted acquisition.
+			auto is_lapped = [this, &job]() -> bool {
+				if (acq_generation_.load(std::memory_order_acquire) != job.acq_gen) {
+					return true;
+				}
+				int64_t latest_seq = frame_count_.load(std::memory_order_acquire);
+				return (latest_seq - job.frame_seq) >= static_cast<int64_t>(buff_frames - 1);
+			};
+
+			if (is_lapped()) {
+				PLOGW << "Det " << id << " skipping overwritten ring-buffer frame for train_id " << job.train_id;
+				continue;
+			}
+
+			const size_t image_bytes = static_cast<size_t>(BYTESPERFRAME(this));
+			const PixelT* src_ptr = acqbuffP + static_cast<size_t>(job.buf_ind) * PIXELSPERFRAME(this);
+			std::memcpy(send_bufP, src_ptr, image_bytes);
+
+			if (is_lapped()) {
+				PLOGW << "Det " << id << " ring buffer lapped during copy for train_id " << job.train_id << "; dropping torn frame";
+				continue;
+			}
+
 			PLOGI
 				<< "Det " << id
 				<< " frame: " << job.frame_seq
@@ -458,7 +509,7 @@ namespace varex {
 				<< " train id: " << job.train_id
 				<< " (queued: " << queue_depth << ")";
 
-			transmit_frame(job, cur_address, cur_port, cur_reconnect_per_frame);
+			transmit_frame(job, reinterpret_cast<const char*>(send_bufP), cur_address, cur_port, cur_reconnect_per_frame);
 		}
 
 		close_streaming_socket();
@@ -483,7 +534,7 @@ namespace varex {
 		Acquisition_GetLatestFrameHeader(detector_handle, &Info, &InfoEx);
 
 		DWORD dwActFrame = 0, dwSecFrame = 0;
-		HIS_RETURN act_ret = Acquisition_GetActFrame(detector_handle, &dwActFrame, &dwSecFrame);
+		UINT act_ret = Acquisition_GetActFrame(detector_handle, &dwActFrame, &dwSecFrame);
 
 		uint16_t slot = detector->buff_ind;
 		if (detector->buff_frames > 0) {
@@ -500,6 +551,7 @@ namespace varex {
 		job.buf_ind = slot;
 		job.train_id = train_id;
 		job.frame_seq = detector->next_frame_seq();
+		job.acq_gen = detector->current_acq_gen();
 		job.hw_frame_cnt = InfoEx.wFrameCnt;
 		job.real_int_ms = InfoEx.wRealInttime_milliSec;
 		job.real_int_us = InfoEx.wRealInttime_microSec;

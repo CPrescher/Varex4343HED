@@ -41,6 +41,7 @@ namespace varex {
 		uint16_t buf_ind;
 		int64_t train_id;
 		int64_t frame_seq;
+		uint64_t acq_gen;
 		uint16_t hw_frame_cnt;
 		uint16_t real_int_ms;
 		uint16_t real_int_us;
@@ -52,6 +53,7 @@ namespace varex {
 		HACQDESC handle;
 		UINT id;
 		PixelT* acqbuffP;
+		PixelT* send_bufP;
 		PixelT* liveframeP;
 		UINT16 buff_frames;
 		UINT16 buff_ind;
@@ -90,12 +92,13 @@ namespace varex {
 		int get_gain();
 
 		int64_t next_frame_seq();
+		uint64_t current_acq_gen() const;
 
 	private:
 		void sender_loop();
 		bool ensure_connected(const std::string& address, const std::string& port);
 		void close_streaming_socket();
-		bool transmit_frame(const FrameJob& job, const std::string& address, const std::string& port, bool reconnect_each_frame);
+		bool transmit_frame(const FrameJob& job, const char* pixel_ptr, const std::string& address, const std::string& port, bool reconnect_each_frame);
 
 		std::mutex control_mutex_;
 		uint32_t exposure_time; // in ms
@@ -118,6 +121,7 @@ namespace varex {
 		std::thread sender_thread_;
 
 		std::atomic<int64_t> frame_count_;
+		std::atomic<uint64_t> acq_generation_;
 	};
 
 	std::vector<std::unique_ptr<Detector>> get_detectors(bool reconnect_per_frame = false);

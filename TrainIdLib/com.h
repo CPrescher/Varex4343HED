@@ -17,7 +17,7 @@ void close_port(HANDLE hPort);
 bool set_dcb(HANDLE hPort, DCB* out_dcb = nullptr);
 
 SerialStatus read_byte(HANDLE hPort, char& out_byte);
-SerialStatus align_to_start(HANDLE hPort);
+SerialStatus align_to_start(HANDLE hPort, size_t max_skip = 128);
 SerialStatus read_until_etx(HANDLE hPort, std::string& payload, size_t max_len = 64);
 
 constexpr char stx = '\x02';

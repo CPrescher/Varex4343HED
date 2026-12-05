@@ -41,6 +41,12 @@ bool set_dcb(HANDLE hPort, DCB* out_dcb) {
 	dcb.StopBits = ONESTOPBIT; // 1 stop bit
 	dcb.fBinary = TRUE;
 	dcb.fParity = FALSE;
+	dcb.fOutxCtsFlow = FALSE;
+	dcb.fOutxDsrFlow = FALSE;
+	dcb.fDsrSensitivity = FALSE;
+	dcb.fOutX = FALSE;
+	dcb.fInX = FALSE;
+	dcb.fAbortOnError = FALSE;
 
 	if (!SetCommState(hPort, &dcb)) {
 		return false;
@@ -54,6 +60,8 @@ bool set_dcb(HANDLE hPort, DCB* out_dcb) {
 	if (!SetCommTimeouts(hPort, &timeouts)) {
 		return false;
 	}
+
+	PurgeComm(hPort, PURGE_RXCLEAR);
 
 	if (out_dcb != nullptr) {
 		*out_dcb = dcb;
@@ -73,9 +81,9 @@ SerialStatus read_byte(HANDLE hPort, char& out_byte) {
 	return SerialStatus::Ok;
 }
 
-SerialStatus align_to_start(HANDLE hPort) {
+SerialStatus align_to_start(HANDLE hPort, size_t max_skip) {
 	char b = 0;
-	while (true) {
+	for (size_t skipped = 0; skipped < max_skip; ++skipped) {
 		SerialStatus st = read_byte(hPort, b);
 		if (st != SerialStatus::Ok) {
 			return st;
@@ -84,6 +92,7 @@ SerialStatus align_to_start(HANDLE hPort) {
 			return SerialStatus::Ok;
 		}
 	}
+	return SerialStatus::Timeout;
 }
 
 SerialStatus read_until_etx(HANDLE hPort, std::string& payload, size_t max_len) {

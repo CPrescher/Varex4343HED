@@ -14,6 +14,7 @@ namespace TrainUSB {
 		TrainInfo g_train_info;
 
 		std::atomic<bool> g_running(false);
+		std::mutex g_lifecycle_mutex;
 		std::thread g_worker;
 
 		void update_train_info_loop(std::wstring port) {
@@ -42,10 +43,13 @@ namespace TrainUSB {
 					continue;
 				}
 				if (st == SerialStatus::Error) {
-					std::cerr << "TrainUSB: serial read error while aligning, reopening port..." << std::endl;
-					close_port(hPort);
-					hPort = INVALID_HANDLE_VALUE;
-					Sleep(500);
+					DWORD errors = 0;
+					if (!ClearCommError(hPort, &errors, NULL)) {
+						std::cerr << "TrainUSB: serial read error while aligning, reopening port..." << std::endl;
+						close_port(hPort);
+						hPort = INVALID_HANDLE_VALUE;
+						Sleep(500);
+					}
 					continue;
 				}
 
@@ -55,10 +59,13 @@ namespace TrainUSB {
 					continue;
 				}
 				if (st == SerialStatus::Error) {
-					std::cerr << "TrainUSB: serial read error while reading frame, reopening port..." << std::endl;
-					close_port(hPort);
-					hPort = INVALID_HANDLE_VALUE;
-					Sleep(500);
+					DWORD errors = 0;
+					if (!ClearCommError(hPort, &errors, NULL)) {
+						std::cerr << "TrainUSB: serial read error while reading frame, reopening port..." << std::endl;
+						close_port(hPort);
+						hPort = INVALID_HANDLE_VALUE;
+						Sleep(500);
+					}
 					continue;
 				}
 
@@ -143,14 +150,16 @@ namespace TrainUSB {
 	}
 
 	void start_update_train_info_thread(const std::wstring& port) {
-		bool expected = false;
-		if (g_running.compare_exchange_strong(expected, true)) {
+		std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+		if (!g_running.load(std::memory_order_acquire)) {
+			g_running.store(true, std::memory_order_release);
 			g_worker = std::thread(update_train_info_loop, port);
 		}
 	}
 
 	void stop_update_train_info_thread() {
-		if (g_running.exchange(false)) {
+		std::lock_guard<std::mutex> lock(g_lifecycle_mutex);
+		if (g_running.exchange(false, std::memory_order_acq_rel)) {
 			if (g_worker.joinable()) {
 				g_worker.join();
 			}

@@ -116,8 +116,8 @@ void set_param(SOCKET /*s*/, varex::Detector& detector, const vector<string>& co
 	}
 	else if (parameter == "exposure_time") {
 		double value = std::stod(command_parts.at(4));
-		if (value < 0.0) {
-			throw std::invalid_argument("Exposure time must be non-negative");
+		if (!std::isfinite(value) || value < 0.0 || value > 4294967.0) {
+			throw std::invalid_argument("Exposure time out of valid range [0, 4294967] ms");
 		}
 		detector.set_exposure_time(static_cast<uint32_t>(std::llround(value)));
 	}

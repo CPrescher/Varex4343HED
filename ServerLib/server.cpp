@@ -1,8 +1,24 @@
 #include "server.h"
 #include <plog/Log.h>
+#include <cstring>
+#include <stdexcept>
+
+namespace {
+	struct AddrInfoGuard {
+		addrinfo* ptr;
+		explicit AddrInfoGuard(addrinfo* p) : ptr(p) {}
+		~AddrInfoGuard() {
+			if (ptr != nullptr) {
+				freeaddrinfo(ptr);
+			}
+		}
+		AddrInfoGuard(const AddrInfoGuard&) = delete;
+		AddrInfoGuard& operator=(const AddrInfoGuard&) = delete;
+	};
+}
 
 long start_WSA()
-// Runs the WSAStartup function with correct parameters and thus, intiates the
+// Runs the WSAStartup function with correct parameters and thus initiates the
 // Winsock DLL.
 {
 	WSAData win_socket_data;
@@ -11,81 +27,95 @@ long start_WSA()
 }
 
 void get_addressinfo(
-	const char*& address,
-	const char*& port,
+	const char* address,
+	const char* port,
 	addrinfo*& server_info
 )
-// Writes a given ip4 address (e.g. "127.0.0.1") and port number (e.g. "5000") into
-// an addinfo struct for later use with the socket library.
+// Resolves an IPv4 address/hostname and port into an addrinfo linked list.
+// Caller is responsible for freeing server_info via freeaddrinfo().
 {
+	server_info = nullptr;
 	struct addrinfo hints;
-	int status;
-	memset(&hints, 0, sizeof hints); // initialize hints;
+	std::memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_INET;
 	hints.ai_socktype = SOCK_STREAM;
 
-	if ((status = getaddrinfo(address, port, &hints, &server_info)) != 0) {
-		throw std::runtime_error("getaddrinfo error: " +
-			(std::string)(char*)gai_strerror(status));
-	};
+	int status = getaddrinfo(address, port, &hints, &server_info);
+	if (status != 0) {
+		throw std::runtime_error(std::string("getaddrinfo error: ") + gai_strerrorA(status));
+	}
 }
 
-
-SOCKET start_listening(addrinfo*& server_info)
-// Starts listening on the given server_info specification. The socket value be returned for 
-// futher use.
+SOCKET start_listening(addrinfo* server_info)
+// Starts listening on the given server_info specification.
 {
-	SOCKET s;
-	s = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
-	if (s < 0) {
-		throw std::runtime_error("Could not create socket!");
+	SOCKET s = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
+	if (s == INVALID_SOCKET) {
+		throw std::runtime_error("Could not create listening socket! WSA error: " + std::to_string(WSAGetLastError()));
 	}
-	if (bind(s, server_info->ai_addr, server_info->ai_addrlen) == -1) {
-		throw std::runtime_error("Could not bind socket!");
-	};
 
-	if (listen(s, SOMAXCONN) == -1) {
-		throw std::runtime_error("Could not start listening on socket!");
+	BOOL reuse = TRUE;
+	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+	if (bind(s, server_info->ai_addr, static_cast<int>(server_info->ai_addrlen)) == SOCKET_ERROR) {
+		int err = WSAGetLastError();
+		closesocket(s);
+		throw std::runtime_error("Could not bind socket! WSA error: " + std::to_string(err));
 	}
+
+	if (listen(s, SOMAXCONN) == SOCKET_ERROR) {
+		int err = WSAGetLastError();
+		closesocket(s);
+		throw std::runtime_error("Could not start listening on socket! WSA error: " + std::to_string(err));
+	}
+
 	PLOGD << "Socket starts listening!";
 	return s;
 }
 
-
 SOCKET start_server(const char* address, const char* port)
-// Creates a socket listening on given address and port. 
-// Standard address should be "0.0.0.0" to discover the server from
-// outside
+// Creates a socket listening on given address and port.
 {
-	struct addrinfo* servinfo;
+	addrinfo* servinfo = nullptr;
 	get_addressinfo(address, port, servinfo);
+	AddrInfoGuard guard(servinfo);
 	return start_listening(servinfo);
 }
 
 SOCKET connect_to_server(const char* address, const char* port)
-// Creates a socket connected to a server with given address and port
+// Creates a socket connected to a server with given address and port.
 {
-	struct addrinfo* server_info;
+	addrinfo* server_info = nullptr;
 	get_addressinfo(address, port, server_info);
+	AddrInfoGuard guard(server_info);
 	return create_client_socket(server_info);
 }
 
-SOCKET create_client_socket(addrinfo*& server_info)
+SOCKET create_client_socket(addrinfo* server_info)
 {
-	SOCKET s;
-	s = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
-	char optval = 1;
-	DWORD doptval = 1;
-	setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &optval, sizeof(optval));
-	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char*)&doptval, sizeof(doptval));
-
-	if (s < 0) {
-		throw std::runtime_error("Could not create socket!");
+	SOCKET s = socket(server_info->ai_family, server_info->ai_socktype, server_info->ai_protocol);
+	if (s == INVALID_SOCKET) {
+		throw std::runtime_error("Could not create client socket! WSA error: " + std::to_string(WSAGetLastError()));
 	}
 
-	if (connect(s, server_info->ai_addr, server_info->ai_addrlen) == -1) {
-		throw std::runtime_error("Could not connect to server!");
-	};
+	BOOL nodelay = TRUE;
+	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+
+	BOOL keepalive = TRUE;
+	setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+
+	int sndbuf = 4 * 1024 * 1024; // 4 MB send buffer for high-throughput 16.6 MB frames
+	setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
+
+	DWORD send_timeout_ms = 5000;
+	setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
+
+	if (connect(s, server_info->ai_addr, static_cast<int>(server_info->ai_addrlen)) == SOCKET_ERROR) {
+		int err = WSAGetLastError();
+		closesocket(s);
+		throw std::runtime_error("Could not connect to server! WSA error: " + std::to_string(err));
+	}
+
 	return s;
 }
 
@@ -94,31 +124,79 @@ SOCKET accept_client(SOCKET server_socket)
 {
 	PLOGD << "Waiting for new connection.";
 
-	SOCKET accepted_socket;
 	struct sockaddr_in client_address;
-	socklen_t addr_size = sizeof client_address;
+	socklen_t addr_size = sizeof(client_address);
 
-	accepted_socket = accept(server_socket, (struct sockaddr*)&client_address, &addr_size);
-	if (accepted_socket == -1) {
-		throw std::runtime_error("Error in accepting connection");
+	SOCKET accepted_socket = accept(server_socket, reinterpret_cast<struct sockaddr*>(&client_address), &addr_size);
+	if (accepted_socket == INVALID_SOCKET) {
+		throw std::runtime_error("Error in accepting connection! WSA error: " + std::to_string(WSAGetLastError()));
 	}
 
 	// Disables the Nagle algorithm for send coalescing:
-	DWORD doptval = 1;
-	setsockopt(accepted_socket, IPPROTO_TCP, TCP_NODELAY, (char*)&doptval, sizeof(doptval));
+	BOOL nodelay = TRUE;
+	setsockopt(accepted_socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
 
 	return accepted_socket;
 }
 
 std::string get_client_ip(SOCKET s)
-// This function reads out the ip of a connected socket and returns it as a string.
+// Reads out the IP of a connected socket and returns it as a string.
 {
 	struct sockaddr_in client_address;
-	socklen_t addr_size = sizeof client_address;
-	if (getpeername(s, (struct sockaddr*)&client_address, &addr_size) != 0) {
+	socklen_t addr_size = sizeof(client_address);
+	if (getpeername(s, reinterpret_cast<struct sockaddr*>(&client_address), &addr_size) != 0) {
 		throw std::runtime_error("Could not read client ip.");
-	};
-	char* clientip = new char[INET_ADDRSTRLEN];
-	inet_ntop(AF_INET, &client_address.sin_addr, clientip, INET_ADDRSTRLEN);
-	return (std::string) clientip;
+	}
+	char clientip[INET_ADDRSTRLEN] = {};
+	if (inet_ntop(AF_INET, &client_address.sin_addr, clientip, sizeof(clientip)) == nullptr) {
+		throw std::runtime_error("Could not format client ip.");
+	}
+	return std::string(clientip);
+}
+
+bool send_all(SOCKET s, const char* data, size_t length)
+// Sends all `length` bytes over TCP, looping on partial sends.
+{
+	if (s == INVALID_SOCKET) {
+		return false;
+	}
+	const size_t max_chunk = 8 * 1024 * 1024; // well within Winsock int limit
+	size_t total_sent = 0;
+	while (total_sent < length) {
+		size_t remaining = length - total_sent;
+		int to_send = static_cast<int>(remaining < max_chunk ? remaining : max_chunk);
+		int sent = send(s, data + total_sent, to_send, 0);
+		if (sent == SOCKET_ERROR || sent == 0) {
+			return false;
+		}
+		total_sent += static_cast<size_t>(sent);
+	}
+	return true;
+}
+
+bool is_socket_closed_by_peer(SOCKET s)
+// Non-blocking check to see if the remote end closed or reset the TCP connection.
+{
+	if (s == INVALID_SOCKET) {
+		return true;
+	}
+	fd_set readfds;
+	FD_ZERO(&readfds);
+	FD_SET(s, &readfds);
+	timeval tv;
+	tv.tv_sec = 0;
+	tv.tv_usec = 0;
+
+	int ready = select(0, &readfds, nullptr, nullptr, &tv);
+	if (ready == SOCKET_ERROR) {
+		return true;
+	}
+	if (ready > 0 && FD_ISSET(s, &readfds)) {
+		char peek_byte = 0;
+		int ret = recv(s, &peek_byte, 1, MSG_PEEK);
+		if (ret <= 0) {
+			return true; // 0 = clean EOF (FIN), SOCKET_ERROR = reset/error
+		}
+	}
+	return false;
 }

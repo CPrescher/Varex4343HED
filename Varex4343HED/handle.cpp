@@ -1,76 +1,128 @@
-#include "server.h"
-#include "varex.h"
 #include "handle.h"
 #include <plog/Log.h>
-#include <vector>
-#include <string>
+#include <cmath>
+#include <cstdint>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-using std::vector;
 using std::string;
+using std::vector;
 
-constexpr int c_recv_buffer_size = 100;
+namespace {
+	constexpr int c_recv_buffer_size = 512;
+	constexpr size_t c_max_pending_size = 4096;
 
-void handle_connection(SOCKET s, std::vector<varex::Detector>* p_detectors)
-// handles the communication between client and the Varex control server
-// it is awaiting commands from the client and acts accordingly
+	struct SocketGuard {
+		SOCKET s;
+		explicit SocketGuard(SOCKET sock) : s(sock) {}
+		~SocketGuard() {
+			if (s != INVALID_SOCKET) {
+				closesocket(s);
+			}
+		}
+		SocketGuard(const SocketGuard&) = delete;
+		SocketGuard& operator=(const SocketGuard&) = delete;
+	};
+}
+
+void handle_connection(SOCKET s, DetectorList* p_detectors)
+// Handles communication between a control client and the Varex control server.
 {
-	string ip = get_client_ip(s);
+	SocketGuard guard(s);
 
-	PLOGD << ip << " connected. Waiting for Message.";
+	string ip = "unknown";
+	try {
+		ip = get_client_ip(s);
+	}
+	catch (const std::exception& e) {
+		PLOGW << "Could not determine client IP: " << e.what();
+	}
+
+	PLOGD << ip << " connected. Waiting for messages.";
 	PLOGD << p_detectors->size() << " detectors are available.";
 
 	char recv_buffer[c_recv_buffer_size];
-	while (recv(s, recv_buffer, c_recv_buffer_size - 1, NULL) > 0) {
-		string command = read_command(recv_buffer);
-		try {
-			handle_command(s, p_detectors, command);
-			//send_success(s);
+	string pending;
+
+	while (true) {
+		int bytes_received = recv(s, recv_buffer, c_recv_buffer_size, 0);
+		if (bytes_received <= 0) {
+			break;
 		}
-		catch(const std::exception& e) {
-			PLOGD << "Unable to understand command: " << command;
-			PLOGD << "Exception: " << e.what();
-			//send_failed(s);
-		};
+
+		pending.append(recv_buffer, static_cast<size_t>(bytes_received));
+		if (pending.size() > c_max_pending_size) {
+			PLOGW << "Client " << ip << " exceeded max control command buffer; closing connection.";
+			break;
+		}
+
+		size_t sep = string::npos;
+		while ((sep = pending.find(';')) != string::npos) {
+			string command = pending.substr(0, sep);
+			pending.erase(0, sep + 1);
+			if (command.empty()) {
+				continue;
+			}
+			try {
+				handle_command(s, p_detectors, command);
+			}
+			catch (const std::exception& e) {
+				PLOGW << "Unable to handle command '" << command << "': " << e.what();
+			}
+		}
 	}
-	PLOGD << "Connection was closed by the client";
+
+	PLOGD << "Connection closed by client " << ip;
 }
 
-void handle_command(SOCKET s, std::vector<varex::Detector>* p_detectors, const string& command) {
+void handle_command(SOCKET s, DetectorList* p_detectors, const string& command) {
 	vector<string> command_parts = split_command(command);
-	int det_index = stoi(command_parts.at(1));
+	int det_index = std::stoi(command_parts.at(1));
+	if (det_index < 0 || static_cast<size_t>(det_index) >= p_detectors->size() || !p_detectors->at(static_cast<size_t>(det_index))) {
+		throw std::out_of_range("Invalid detector index: " + std::to_string(det_index));
+	}
+
+	varex::Detector& detector = *(p_detectors->at(static_cast<size_t>(det_index)));
 	string verb = command_parts.at(2);
 
 	if (verb == "set") {
-		set_param(s, p_detectors->at(det_index), command_parts);
+		set_param(s, detector, command_parts);
 	}
 	else if (verb == "get") {
-		get_param(s, p_detectors->at(det_index), command_parts);
+		get_param(s, detector, command_parts);
 	}
 	else if (verb == "start_acquisition") {
-		p_detectors->at(det_index).start_acquisition();
+		detector.start_acquisition();
 	}
 	else if (verb == "stop_acquisition") {
-		p_detectors->at(det_index).stop_acquisition();
+		detector.stop_acquisition();
 	}
 	else {
-		PLOGD << "Unable to understand command: " << command;
+		PLOGW << "Unable to understand command: " << command;
 	}
 }
 
-void set_param(SOCKET s, varex::Detector& detector, const vector<string>& command_parts) {
+void set_param(SOCKET /*s*/, varex::Detector& detector, const vector<string>& command_parts) {
 	string parameter = command_parts.at(3);
 	if (parameter == "gain") {
-		int value = stoi(command_parts.at(4));
-		detector.set_gain(value);
+		int value = std::stoi(command_parts.at(4));
+		if (value < 0) {
+			throw std::invalid_argument("Gain must be non-negative");
+		}
+		detector.set_gain(static_cast<uint32_t>(value));
 	}
 	else if (parameter == "exposure_time") {
-		double value = stod(command_parts.at(4));
-		detector.set_exposure_time(value);
+		double value = std::stod(command_parts.at(4));
+		if (value < 0.0) {
+			throw std::invalid_argument("Exposure time must be non-negative");
+		}
+		detector.set_exposure_time(static_cast<uint32_t>(std::llround(value)));
 	}
 	else if (parameter == "trigger_mode") {
-		int value = stoi(command_parts.at(4));
+		int value = std::stoi(command_parts.at(4));
 		if (value) {
 			detector.enable_external_trigger();
 		}
@@ -82,43 +134,34 @@ void set_param(SOCKET s, varex::Detector& detector, const vector<string>& comman
 		detector.set_streaming_target(command_parts.at(4), command_parts.at(5));
 	}
 	else {
-
+		PLOGW << "Unknown set parameter: " << parameter;
 	}
 }
 
 void get_param(SOCKET s, varex::Detector& detector, const vector<string>& command_parts) {
 	string parameter = command_parts.at(3);
 	if (parameter == "status") {
-		char status = (char)detector.get_status();
-		send(s, (char *)&status, sizeof(status), NULL);
+		char status = static_cast<char>(detector.get_status());
+		send_all(s, &status, sizeof(status));
 	}
 	else if (parameter == "gain") {
-		char gain = detector.get_gain();
+		char gain = static_cast<char>(detector.get_gain());
 		PLOGD << "Gain requested.";
-		send(s, &gain, sizeof(gain), NULL);
+		send_all(s, &gain, sizeof(gain));
 	}
 	else if (parameter == "exposure_time") {
-		int exposure_time = detector.get_exposure_time();
+		int32_t exposure_time = static_cast<int32_t>(detector.get_exposure_time());
 		PLOGD << "Exposure time requested.";
-		send(s, (char*)&exposure_time, sizeof(exposure_time), NULL);
+		send_all(s, reinterpret_cast<const char*>(&exposure_time), sizeof(exposure_time));
 	}
 	else if (parameter == "trigger_mode") {
-		char trigger_mode = (char)detector.get_trigger_mode();
+		char trigger_mode = static_cast<char>(detector.get_trigger_mode());
 		PLOGD << "Trigger mode requested.";
-		send(s, (char*)&trigger_mode, sizeof(trigger_mode), NULL);
+		send_all(s, &trigger_mode, sizeof(trigger_mode));
 	}
-	/*
-	else if (parameter == "streaming_target") {
-		string target = varex_server::get_streaming_target(det_index);
-	}*/
-	// still needs to send it back...
-}
-
-string read_command(const char* recv_buffer) {
-	std::istringstream recv_stream(recv_buffer);
-	string recv_str;
-	std::getline(recv_stream, recv_str, ';');
-	return recv_str;
+	else {
+		PLOGW << "Unknown get parameter: " << parameter;
+	}
 }
 
 vector<string> split_command(const string& command) {
@@ -138,9 +181,9 @@ vector<string> split(const string& str, char delimiter)
 }
 
 void send_success(SOCKET s) {
-	send(s, "1", 1, NULL);
+	send_all(s, "1", 1);
 }
 
 void send_failed(SOCKET s) {
-	send(s, "0", 1, NULL);
+	send_all(s, "0", 1);
 }

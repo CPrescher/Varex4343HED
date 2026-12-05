@@ -56,7 +56,7 @@ namespace varex {
 		PixelT* send_bufP;
 		PixelT* liveframeP;
 		UINT16 buff_frames;
-		UINT16 buff_ind;
+		std::atomic<uint16_t> buff_ind;
 		WORD gain;
 		UINT16 rows, columns;
 		HANDLE acqEndEvent;
@@ -123,7 +123,7 @@ namespace varex {
 
 		std::atomic<int64_t> frame_count_;
 		std::atomic<uint64_t> acq_generation_;
-		int64_t last_frame_train_id_;
+		int64_t last_frame_train_id_; // guarded by queue_mutex_
 	};
 
 	std::vector<std::unique_ptr<Detector>> get_detectors(bool reconnect_per_frame = false);

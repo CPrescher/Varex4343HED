@@ -99,8 +99,9 @@ SerialStatus read_until_etx(HANDLE hPort, std::string& payload, size_t max_len) 
 	payload.clear();
 	payload.reserve(32);
 
+	const size_t max_total_reads = max_len * 2;
 	char b = 0;
-	while (payload.size() <= max_len) {
+	for (size_t total = 0; total < max_total_reads; ++total) {
 		SerialStatus st = read_byte(hPort, b);
 		if (st != SerialStatus::Ok) {
 			payload.clear();
@@ -114,8 +115,14 @@ SerialStatus read_until_etx(HANDLE hPort, std::string& payload, size_t max_len) 
 			payload.clear();
 			continue;
 		}
-		payload.push_back(b);
+		if (payload.size() < max_len) {
+			payload.push_back(b);
+		}
+		else {
+			payload.clear();
+			return SerialStatus::Timeout; // exceeded max_len; discard and resync
+		}
 	}
 	payload.clear();
-	return SerialStatus::Timeout; // exceeded max_len; discard and resync
+	return SerialStatus::Timeout;
 }

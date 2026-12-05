@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <plog/Log.h>
 #include <plog/Appenders/ConsoleAppender.h>
@@ -18,7 +19,7 @@ namespace {
 			<< "Options:\n"
 			<< "  --port <port>           Control server TCP port (default: 3490)\n"
 			<< "  --com <COMx>            Train ID serial port (default: COM3)\n"
-			<< "  --target <ip:port>      Optional initial streaming target for detector 0\n"
+			<< "  --target <ip:port>      Optional initial streaming target (repeatable for Det 0, Det 1, ...)\n"
 			<< "                          (useful if Karabo is already running and not restarted)\n"
 			<< "  --reconnect-per-frame   Close and reconnect streaming TCP socket on every frame\n"
 			<< "                          (default: persistent TCP connection, reconnect only on error)\n"
@@ -30,8 +31,7 @@ namespace {
 int main(int argc, char* argv[]) {
 	std::string control_port = "3490";
 	std::string com_port = "COM3";
-	std::string initial_target_ip;
-	std::string initial_target_port;
+	std::vector<std::pair<std::string, std::string>> initial_targets;
 	bool reconnect_per_frame = false;
 	plog::Severity log_level = plog::info;
 
@@ -72,8 +72,7 @@ int main(int argc, char* argv[]) {
 				std::cerr << "Invalid --target format (expected ip:port): " << target << std::endl;
 				return 1;
 			}
-			initial_target_ip = target.substr(0, colon);
-			initial_target_port = target.substr(colon + 1);
+			initial_targets.push_back(std::make_pair(target.substr(0, colon), target.substr(colon + 1)));
 		}
 		else if (arg == "--log-level") {
 			if (i + 1 >= argc) {
@@ -123,8 +122,8 @@ int main(int argc, char* argv[]) {
 		DetectorList detectors = varex::get_detectors(reconnect_per_frame);
 		// varex::enable_logging();
 
-		if (!initial_target_ip.empty() && !detectors.empty()) {
-			detectors[0]->set_streaming_target(initial_target_ip, initial_target_port);
+		for (size_t idx = 0; idx < initial_targets.size() && idx < detectors.size(); ++idx) {
+			detectors[idx]->set_streaming_target(initial_targets[idx].first, initial_targets[idx].second);
 		}
 
 		SOCKET entry_socket = start_server("0.0.0.0", control_port.c_str());

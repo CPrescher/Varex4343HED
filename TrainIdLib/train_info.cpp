@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <mutex>
 #include <thread>
@@ -17,8 +18,50 @@ namespace TrainUSB {
 		std::mutex g_lifecycle_mutex;
 		std::thread g_worker;
 
+		bool parse_and_validate_payload(std::string payload, TrainInfo& out_info, int64_t& out_id) {
+			while (!payload.empty() && (payload.back() == '\r' || payload.back() == '\n')) {
+				payload.pop_back();
+			}
+			if (payload.size() != 26) {
+				return false;
+			}
+			for (size_t i = 0; i < 26; ++i) {
+				if (!std::isxdigit(static_cast<unsigned char>(payload[i]))) {
+					return false;
+				}
+			}
+			std::string id_str = payload.substr(0, 16);
+			if (!try_hex2int(id_str, out_id) || out_id <= 0) {
+				return false;
+			}
+			out_info.id = id_str;
+			out_info.beam_mode = payload.substr(16, 8);
+			out_info.crc = payload.substr(24, 2);
+			return true;
+		}
+
 		void update_train_info_loop(std::wstring port) {
 			HANDLE hPort = INVALID_HANDLE_VALUE;
+			int64_t last_accepted_id = 0;
+			int64_t pending_candidate_id = 0;
+			int consecutive_errors = 0;
+
+			auto handle_serial_error = [&](const char* phase) {
+				++consecutive_errors;
+				DWORD errors = 0;
+				if (!ClearCommError(hPort, &errors, NULL) || consecutive_errors >= 5) {
+					std::cerr << "TrainUSB: serial read error while " << phase
+						<< " (consecutive=" << consecutive_errors << "), reopening port..." << std::endl;
+					close_port(hPort);
+					hPort = INVALID_HANDLE_VALUE;
+					consecutive_errors = 0;
+					Sleep(500);
+				}
+				else {
+					Sleep(50);
+				}
+			};
+
 			while (g_running.load(std::memory_order_acquire)) {
 				if (hPort == INVALID_HANDLE_VALUE) {
 					hPort = open_port(port.c_str());
@@ -36,54 +79,72 @@ namespace TrainUSB {
 						Sleep(1000);
 						continue;
 					}
+					consecutive_errors = 0;
 				}
 
 				SerialStatus st = align_to_start(hPort);
 				if (st == SerialStatus::Timeout) {
+					consecutive_errors = 0;
 					continue;
 				}
 				if (st == SerialStatus::Error) {
-					DWORD errors = 0;
-					if (!ClearCommError(hPort, &errors, NULL)) {
-						std::cerr << "TrainUSB: serial read error while aligning, reopening port..." << std::endl;
-						close_port(hPort);
-						hPort = INVALID_HANDLE_VALUE;
-						Sleep(500);
-					}
+					handle_serial_error("aligning");
 					continue;
 				}
 
 				std::string payload;
 				st = read_until_etx(hPort, payload, 64);
 				if (st == SerialStatus::Timeout) {
+					consecutive_errors = 0;
 					continue;
 				}
 				if (st == SerialStatus::Error) {
-					DWORD errors = 0;
-					if (!ClearCommError(hPort, &errors, NULL)) {
-						std::cerr << "TrainUSB: serial read error while reading frame, reopening port..." << std::endl;
-						close_port(hPort);
-						hPort = INVALID_HANDLE_VALUE;
-						Sleep(500);
-					}
+					handle_serial_error("reading frame");
 					continue;
 				}
 
-				if (payload.size() < 26) {
-					continue;
-				}
-
-				int64_t parsed_id = 0;
-				std::string id_str = payload.substr(0, 16);
-				if (!try_hex2int(id_str, parsed_id)) {
-					continue;
-				}
+				consecutive_errors = 0;
 
 				TrainInfo parsed;
-				parsed.id = id_str;
-				parsed.beam_mode = payload.substr(16, 8);
-				parsed.crc = payload.substr(24, 2);
+				int64_t parsed_id = 0;
+				if (!parse_and_validate_payload(payload, parsed, parsed_id)) {
+					continue;
+				}
 
+				// Glitch filter: prevent a single corrupted serial packet (e.g. 1-bit flip)
+				// from jumping g_current_train_id forward and poisoning downstream monotonic ratchets.
+				bool accept = false;
+				if (last_accepted_id == 0) {
+					// Initial lock: require two consecutive consistent packets
+					if (pending_candidate_id > 0 && parsed_id >= pending_candidate_id && parsed_id <= pending_candidate_id + 5) {
+						accept = true;
+						pending_candidate_id = 0;
+					}
+					else {
+						pending_candidate_id = parsed_id;
+					}
+				}
+				else if (parsed_id >= last_accepted_id && parsed_id <= last_accepted_id + 20) {
+					// Normal continuous 10 Hz progression (or brief <=2s gap)
+					accept = true;
+					pending_candidate_id = 0;
+				}
+				else {
+					// Large jump or backwards discontinuity: require confirmation by the next packet
+					if (pending_candidate_id > 0 && parsed_id >= pending_candidate_id && parsed_id <= pending_candidate_id + 5) {
+						accept = true;
+						pending_candidate_id = 0;
+					}
+					else {
+						pending_candidate_id = parsed_id;
+					}
+				}
+
+				if (!accept) {
+					continue;
+				}
+
+				last_accepted_id = parsed_id;
 				g_current_train_id.store(parsed_id, std::memory_order_release);
 				{
 					std::lock_guard<std::mutex> lock(g_train_info_mutex);
@@ -100,18 +161,8 @@ namespace TrainUSB {
 		if (read_until_etx(hPort, payload, 64) != SerialStatus::Ok) {
 			return false;
 		}
-		if (payload.size() < 26) {
-			return false;
-		}
-		for (size_t i = 0; i < 16; ++i) {
-			if (!std::isxdigit(static_cast<unsigned char>(payload[i]))) {
-				return false;
-			}
-		}
-		out_info.id = payload.substr(0, 16);
-		out_info.beam_mode = payload.substr(16, 8);
-		out_info.crc = payload.substr(24, 2);
-		return true;
+		int64_t parsed_id = 0;
+		return parse_and_validate_payload(payload, out_info, parsed_id);
 	}
 
 	std::ostream& operator<<(std::ostream& os, const TrainInfo& info) {
@@ -135,6 +186,9 @@ namespace TrainUSB {
 		errno = 0;
 		unsigned long long val = std::strtoull(hex.c_str(), &endptr, 16);
 		if (errno != 0 || endptr != hex.c_str() + hex.size()) {
+			return false;
+		}
+		if (val > static_cast<unsigned long long>(INT64_MAX)) {
 			return false;
 		}
 		out_value = static_cast<int64_t>(val);

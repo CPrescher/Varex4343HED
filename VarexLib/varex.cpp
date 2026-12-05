@@ -1,37 +1,37 @@
-#include "server.h"
 #include "varex.h"
 #include "train_info.h"
 #include <plog/Log.h>
-#include <iostream>
-#include <vector>
-#include <string>
-
+#include <cstdio>
+#include <cstring>
+#include <malloc.h>
 
 namespace varex {
-	__int64 frame_count = 0;
 
-	std::vector<Detector> get_detectors() {
+	std::vector<std::unique_ptr<Detector>> get_detectors(bool reconnect_per_frame) {
 		PLOGI << "Initializing detectors...";
 		unsigned int num_detectors = get_detector_num();
 		PLOGI << "Found " << num_detectors << " detectors.";
 
-		std::vector<Detector> detectors;
+		std::vector<std::unique_ptr<Detector>> detectors;
+		detectors.reserve(num_detectors);
 		ACQDESCPOS desc_pos = 0;
 
-		for (int i = 0; i < num_detectors; i++) {
-			varex::Detector* detector = new Detector();
-			varex::get_next_varex(&desc_pos, i, *detector);
+		for (unsigned int i = 0; i < num_detectors; i++) {
+			std::unique_ptr<Detector> detector(new Detector());
+			detector->set_reconnect_per_frame(reconnect_per_frame);
+			get_next_varex(&desc_pos, static_cast<int>(i), *detector);
+			detector->start_sender_thread();
 			detector->enable_internal_trigger();
 			detector->set_exposure_time(100);
 			detector->start_acquisition();
-			detectors.push_back(*detector);
+			detectors.push_back(std::move(detector));
 		}
 		return detectors;
 	}
 
 	unsigned int get_detector_num() {
-		unsigned int uiNumSensors;
-		int iRet = Acquisition_EnumSensors(&uiNumSensors, true, false);
+		unsigned int uiNumSensors = 0;
+		Acquisition_EnumSensors(&uiNumSensors, true, false);
 		return uiNumSensors;
 	}
 
@@ -42,19 +42,21 @@ namespace varex {
 		CHwHeaderInfoEx header_info_ex;
 		if (Acquisition_GetNextSensor(desc_pos, &detector_handle) != HIS_ALL_OK) {
 			throw VarexException("Error accessing sensor.");
-		};
+		}
+		detector.id = static_cast<UINT>(index);
+		detector.handle = detector_handle;
 		Acquisition_GetHwHeaderInfoEx(detector_handle, &header_info, &header_info_ex);
 
-		int channel;
-		UINT channel_type;
+		int channel = 0;
+		UINT channel_type = 0;
 		if (Acquisition_GetCommChannel(detector_handle, &channel_type, &channel)) {
 			throw VarexException("Failed to request communication channel for sensor.");
 		}
 
 		// detector info parameters:
-		UINT frames, rows, columns, data_type, sort_flags;
-		BOOL irq_enabled;
-		DWORD acq_type, system_id, sync_mode, access;
+		UINT frames = 0, rows = 0, columns = 0, data_type = 0, sort_flags = 0;
+		BOOL irq_enabled = FALSE;
+		DWORD acq_type = 0, system_id = 0, sync_mode = 0, access = 0;
 
 		// initialize the detector
 		Acquisition_Abort(detector_handle);
@@ -67,18 +69,20 @@ namespace varex {
 			throw VarexException("Error requesting configuration of sensor.");
 		}
 
-		detector.id = index;
-		detector.handle = detector_handle;
-		detector.rows = rows;
-		detector.columns = columns;
+		detector.rows = static_cast<UINT16>(rows);
+		detector.columns = static_cast<UINT16>(columns);
 		detector.buff_frames = BUFFERSPERDET;
-		detector.acqbuffP = (PixelT*)_aligned_malloc(BYTESPERBUFFER(&detector), BUFALIGNMENT);
-		if (detector.acqbuffP != 0) {
-			memset(detector.acqbuffP, 0, BYTESPERBUFFER(&detector));
+		detector.acqbuffP = static_cast<PixelT*>(_aligned_malloc(BYTESPERBUFFER(&detector), BUFALIGNMENT));
+		detector.send_bufP = static_cast<PixelT*>(_aligned_malloc(BYTESPERFRAME(&detector), BUFALIGNMENT));
+		if (detector.acqbuffP != nullptr && detector.send_bufP != nullptr) {
+			std::memset(detector.acqbuffP, 0, BYTESPERBUFFER(&detector));
+			std::memset(detector.send_bufP, 0, BYTESPERFRAME(&detector));
 		}
 		else {
-			throw VarexException("unable to allocate memory.");
+			throw VarexException("Unable to allocate acquisition buffer memory.");
 		}
+
+		// Register stable heap address of Detector (never copied/moved)
 		Acquisition_SetAcqData(detector.handle, &detector);
 
 		if (Acquisition_DefineDestBuffers(detector.handle, detector.acqbuffP,
@@ -94,190 +98,467 @@ namespace varex {
 		}
 	}
 
-	Detector::Detector() {
-		state = varex::AcquisitionState::Idle;
-		trigger_mode = varex::TriggerMode::Internal;
-		gain = STDGAIN;
-		exposure_time = 12;
-		streaming_socket = NULL;
-		streaming_address = "";
-		streaming_port = "";
-		buff_ind = 0;
+	Detector::Detector()
+		: handle(NULL),
+		  id(0),
+		  acqbuffP(nullptr),
+		  send_bufP(nullptr),
+		  liveframeP(nullptr),
+		  buff_frames(0),
+		  buff_ind(0),
+		  gain(STDGAIN),
+		  rows(0),
+		  columns(0),
+		  acqEndEvent(NULL),
+		  exposure_time(12),
+		  state(AcquisitionState::Idle),
+		  trigger_mode(TriggerMode::Internal),
+		  streaming_socket(INVALID_SOCKET),
+		  streaming_address(""),
+		  streaming_port(""),
+		  reconnect_per_frame_(false),
+		  target_generation_(0),
+		  dropped_overruns_(0),
+		  stop_sender_(false),
+		  frame_count_(0),
+		  acq_generation_(0)
+	{
 	}
 
-	varex::AcquisitionState Detector::get_status() {
+	Detector::~Detector() {
+		if (handle != NULL) {
+			Acquisition_Abort(handle);
+			Acquisition_SetCallbacksAndMessages(handle, NULL, 0, 0, NULL, NULL);
+			Acquisition_SetAcqData(handle, nullptr);
+		}
+		stop_sender_thread();
+		close_streaming_socket();
+		if (handle != NULL) {
+			Acquisition_Close(handle);
+			handle = NULL;
+		}
+		if (send_bufP != nullptr) {
+			_aligned_free(send_bufP);
+			send_bufP = nullptr;
+		}
+		if (acqbuffP != nullptr) {
+			_aligned_free(acqbuffP);
+			acqbuffP = nullptr;
+		}
+		if (liveframeP != nullptr) {
+			_aligned_free(liveframeP);
+			liveframeP = nullptr;
+		}
+	}
+
+	AcquisitionState Detector::get_status() {
+		std::lock_guard<std::mutex> lock(control_mutex_);
 		return state;
 	}
 
 	void Detector::set_exposure_time(uint32_t milli_seconds) {
-		exposure_time = milli_seconds;
-		DWORD sync_time = milli_seconds * 1000; // set in microseconds 
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (milli_seconds > 4294967U) {
+			PLOGW << "Exposure time " << milli_seconds << " ms exceeds 32-bit microsecond limit for Varex " << id;
+			return;
+		}
+		DWORD sync_time = static_cast<DWORD>(milli_seconds) * 1000U; // set in microseconds
 		if (Acquisition_SetTimerSync(handle, &sync_time) == HIS_ALL_OK) {
+			exposure_time = milli_seconds;
 			PLOGI << "Exposure time for Varex " << id << " set to: "
 				<< milli_seconds << " ms";
 		}
 		else {
-			PLOGI << "Failed to set exposure time for Varex " << id <<
-				" to: " << milli_seconds << " ms";
+			PLOGW << "Failed to set exposure time for Varex " << id
+				<< " to: " << milli_seconds << " ms";
 		}
 	}
 
 	uint32_t Detector::get_exposure_time() {
+		std::lock_guard<std::mutex> lock(control_mutex_);
 		return exposure_time;
 	}
 
-	void Detector::set_gain(uint32_t gain) {
-		if (gain >= 1 and gain <= 7) {
-			if (Acquisition_SetCameraGain(handle, gain) == HIS_ALL_OK) {
-				PLOGI << "Gain for Varex " << id << " set to: "
-					<< gain;
+	void Detector::set_gain(uint32_t new_gain) {
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (new_gain >= 1 && new_gain <= 7) {
+			if (Acquisition_SetCameraGain(handle, static_cast<WORD>(new_gain)) == HIS_ALL_OK) {
+				gain = static_cast<WORD>(new_gain);
+				PLOGI << "Gain for Varex " << id << " set to: " << new_gain;
 			}
 			else {
-				PLOGI << "Failed to set gain for Varex " << id
-					<< " to: " << gain;
+				PLOGW << "Failed to set gain for Varex " << id << " to: " << new_gain;
 			}
 		}
 		else {
-			PLOGI << "Could not set gain to " << gain << ". Value is out of range=[1, 7])";
+			PLOGW << "Could not set gain to " << new_gain << ". Value is out of range=[1, 7]";
 		}
 	}
 
 	int Detector::get_gain() {
-		return gain;
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		return static_cast<int>(gain);
 	}
-
 
 	void Detector::enable_external_trigger() {
-		if (Acquisition_SetFrameSyncMode(handle, HIS_SYNCMODE_EXTERNAL_TRIGGER) 
-			== HIS_ALL_OK)
-		{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (Acquisition_SetFrameSyncMode(handle, HIS_SYNCMODE_EXTERNAL_TRIGGER) == HIS_ALL_OK) {
 			PLOGI << "Set Varex " << id << " to external trigger";
-			trigger_mode = varex::TriggerMode::External;
+			trigger_mode = TriggerMode::External;
 		}
-		else 
-		{
-			PLOGI << "Failed to set Varex " << id << " to external trigger";
-		}
-	}
-	void Detector::enable_internal_trigger() {
-		if(Acquisition_SetFrameSyncMode(handle, HIS_SYNCMODE_INTERNAL_TIMER)
-			== HIS_ALL_OK)
-		{
-			PLOGI << "Set Varex " << id << " to internal trigger ";
-			trigger_mode = varex::TriggerMode::Internal;
-		}
-		else
-		{
-			PLOGI << "Failed to set Varex " << id << " to internal trigger";
+		else {
+			PLOGW << "Failed to set Varex " << id << " to external trigger";
 		}
 	}
 
-	varex::TriggerMode Detector::get_trigger_mode() {
+	void Detector::enable_internal_trigger() {
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (Acquisition_SetFrameSyncMode(handle, HIS_SYNCMODE_INTERNAL_TIMER) == HIS_ALL_OK) {
+			PLOGI << "Set Varex " << id << " to internal trigger";
+			trigger_mode = TriggerMode::Internal;
+		}
+		else {
+			PLOGW << "Failed to set Varex " << id << " to internal trigger";
+		}
+	}
+
+	TriggerMode Detector::get_trigger_mode() {
+		std::lock_guard<std::mutex> lock(control_mutex_);
 		return trigger_mode;
 	}
 
 	void Detector::start_acquisition() {
-		if (Acquisition_Acquire_Image(handle, buff_frames, 0, HIS_SEQ_CONTINUOUS, NULL, NULL, NULL)
-			== HIS_ALL_OK)
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (state == AcquisitionState::Collecting) {
+			PLOGI << "Varex " << id << " is already collecting; ignoring duplicate start_acquisition";
+			return;
+		}
 		{
+			std::lock_guard<std::mutex> qlock(queue_mutex_);
+			frame_queue_.clear();
+			acq_generation_.fetch_add(1, std::memory_order_release);
+		}
+		buff_ind = 0;
+		Acquisition_ResetFrameCnt(handle);
+		if (Acquisition_Acquire_Image(handle, buff_frames, 0, HIS_SEQ_CONTINUOUS, NULL, NULL, NULL) == HIS_ALL_OK) {
 			PLOGI << "Start acquisition for Varex " << id;
 			state = AcquisitionState::Collecting;
 		}
 		else {
-			PLOGI << "Failed to start acquisition for Varex " << id;
+			PLOGW << "Failed to start acquisition for Varex " << id;
 		}
 	}
+
 	void Detector::stop_acquisition() {
-		if (Acquisition_Abort(handle) == HIS_ALL_OK)
-		{
+		std::lock_guard<std::mutex> lock(control_mutex_);
+		if (Acquisition_Abort(handle) == HIS_ALL_OK) {
 			PLOGI << "Stopped acquisition for Varex " << id;
 			state = AcquisitionState::Idle;
 		}
-		else 
-		{
-			PLOGI << "Failed to stop acquisition for Varex " << id;
-		}
-	}
-
-
-	void Detector::send_image(bool with_train_id) {
-		if (streaming_address == "") {
-			return;
-		}
-
-		__int64 train_id = TrainUSB::get_current_train_id();
-		if (streaming_socket) { 
-			 set_streaming_target(streaming_address, streaming_port);
-		}
-		if (with_train_id and streaming_socket != NULL) {
-			if (send(streaming_socket, (char*)&train_id, sizeof(&train_id), 0) != SOCKET_ERROR) {
-				PLOGD << "Sent train_id: " << train_id;
-			}
-			else {
-				PLOGW << "ERROR: could not send train_id: " << train_id;
-			}
-		}
-		int image_size = rows * columns * sizeof(PixelT);
-		if (send(streaming_socket, (char*)(acqbuffP + buff_ind * PIXELSPERFRAME(this)), BYTESPERFRAME(this), 0) != SOCKET_ERROR) {
-			
-		}
 		else {
-			PLOGW << "ERROR: could not send image to streaming target!";
+			PLOGW << "Failed to stop acquisition for Varex " << id;
 		}
-		
 	}
-
 
 	void Detector::set_streaming_target(const std::string& address, const std::string& port) {
-		PLOGD << "Setting Streaming Target to: " << address << ":" << port;
-		if (streaming_socket){ closesocket(streaming_socket); } //close old socket
-
-		try {
-			streaming_socket = connect_to_server(address.c_str(), port.c_str());
-			PLOGD << "Connected to server: " << address << ":" << port;
+		PLOGI << "Setting Streaming Target for Varex " << id << " to: " << address << ":" << port;
+		{
+			std::lock_guard<std::mutex> lock(queue_mutex_);
 			streaming_address = address;
 			streaming_port = port;
+			++target_generation_;
 		}
-		catch (const std::exception& e) {
-			PLOGW << "Could not connect to server: " << address << ":" << port;
-			PLOGW << "Exception: " << e.what();
-			streaming_socket = NULL;
+		queue_cv_.notify_one();
+	}
+
+	void Detector::set_reconnect_per_frame(bool enable) {
+		{
+			std::lock_guard<std::mutex> lock(queue_mutex_);
+			reconnect_per_frame_ = enable;
+			++target_generation_;
 		}
+		queue_cv_.notify_one();
+	}
 
-		PLOGD << "streaming socket: " << streaming_socket;
+	void Detector::start_sender_thread() {
+		if (!sender_thread_.joinable()) {
+			{
+				std::lock_guard<std::mutex> qlock(queue_mutex_);
+				stop_sender_ = false;
+			}
+			sender_thread_ = std::thread(&Detector::sender_loop, this);
+		}
+	}
 
-		Acquisition_SetAcqData(handle, this);
+	void Detector::stop_sender_thread() {
+		{
+			std::lock_guard<std::mutex> qlock(queue_mutex_);
+			stop_sender_ = true;
+		}
+		queue_cv_.notify_all();
+		if (sender_thread_.joinable()) {
+			sender_thread_.join();
+		}
 	}
 
 	void Detector::increment_buffer_index() {
 		buff_ind++;
-		if (buff_ind == buff_frames) buff_ind = 0;
+		if (buff_ind >= buff_frames) {
+			buff_ind = 0;
+		}
 	}
 
-	void CALLBACK frame_callback(HACQDESC detector_handle) 
+	int64_t Detector::next_frame_seq() {
+		return frame_count_.fetch_add(1, std::memory_order_acq_rel) + 1;
+	}
+
+	uint64_t Detector::current_acq_gen() const {
+		return acq_generation_.load(std::memory_order_acquire);
+	}
+
+	void Detector::enqueue_frame(const FrameJob& job) {
+		// Keep 4 slots of headroom between sender copy and XISL DMA writes
+		const size_t max_queued = (buff_frames > 4) ? static_cast<size_t>(buff_frames - 4) : 1;
+		{
+			std::lock_guard<std::mutex> qlock(queue_mutex_);
+			while (frame_queue_.size() >= max_queued) {
+				frame_queue_.pop_front();
+				++dropped_overruns_;
+			}
+			frame_queue_.push_back(job);
+		}
+		queue_cv_.notify_one();
+	}
+
+	void Detector::close_streaming_socket() {
+		if (streaming_socket != INVALID_SOCKET) {
+			closesocket(streaming_socket);
+			streaming_socket = INVALID_SOCKET;
+		}
+	}
+
+	bool Detector::ensure_connected(const std::string& address, const std::string& port) {
+		if (address.empty() || port.empty()) {
+			return false;
+		}
+		if (streaming_socket != INVALID_SOCKET) {
+			return true;
+		}
+		try {
+			streaming_socket = connect_to_server(address.c_str(), port.c_str());
+			PLOGI << "Det " << id << " connected to streaming target " << address << ":" << port;
+			return true;
+		}
+		catch (const std::exception& e) {
+			PLOGW << "Det " << id << " could not connect to " << address << ":" << port
+				<< " (" << e.what() << ")";
+			streaming_socket = INVALID_SOCKET;
+			return false;
+		}
+	}
+
+	bool Detector::transmit_frame(
+		const FrameJob& job,
+		const char* pixel_ptr,
+		const std::string& address,
+		const std::string& port,
+		bool reconnect_each_frame)
 	{
-		Detector* detector;
-		Acquisition_GetAcqData(detector_handle, (void**)&detector);
+		if (address.empty() || port.empty()) {
+			return true;
+		}
+
+		const size_t image_bytes = static_cast<size_t>(BYTESPERFRAME(this));
+		const int64_t train_id = job.train_id;
+
+		if (reconnect_each_frame) {
+			close_streaming_socket();
+			if (!ensure_connected(address, port)) {
+				return false;
+			}
+			bool ok = send_all(streaming_socket, reinterpret_cast<const char*>(&train_id), sizeof(train_id))
+				&& send_all(streaming_socket, pixel_ptr, image_bytes);
+			if (!ok) {
+				PLOGW << "Det " << id << " failed sending frame for train_id " << train_id
+					<< " (WSA error " << WSAGetLastError() << ")";
+			}
+			// Close immediately so an EOF-delimited receiver gets the frame without waiting for the next one
+			close_streaming_socket();
+			return ok;
+		}
+
+		// Persistent TCP mode: detect if peer cleanly closed/reset socket since last frame
+		if (streaming_socket != INVALID_SOCKET && is_socket_closed_by_peer(streaming_socket)) {
+			PLOGD << "Det " << id << " streaming peer closed connection; reconnecting...";
+			close_streaming_socket();
+		}
+
+		for (int attempt = 0; attempt < 2; ++attempt) {
+			bool was_existing = (streaming_socket != INVALID_SOCKET);
+			if (!ensure_connected(address, port)) {
+				return false;
+			}
+
+			bool ok = send_all(streaming_socket, reinterpret_cast<const char*>(&train_id), sizeof(train_id))
+				&& send_all(streaming_socket, pixel_ptr, image_bytes);
+			if (ok) {
+				return true;
+			}
+
+			int err = WSAGetLastError();
+			PLOGW << "Det " << id << " send failed for train_id " << train_id
+				<< " (WSA error " << err << "); closing socket";
+			close_streaming_socket();
+
+			// If we failed on an already-open socket, retry once on a fresh connection
+			if (!was_existing) {
+				break;
+			}
+		}
+		return false;
+	}
+
+	void Detector::sender_loop() {
+		uint64_t last_generation = 0;
+		std::string cur_address;
+		std::string cur_port;
+		bool cur_reconnect_per_frame = false;
+
+		while (true) {
+			FrameJob job;
+			bool has_job = false;
+			size_t queue_depth = 0;
+			uint64_t overruns = 0;
+			uint64_t latest_generation = 0;
+
+			{
+				std::unique_lock<std::mutex> qlock(queue_mutex_);
+				queue_cv_.wait(qlock, [this, last_generation]() {
+					return stop_sender_ || !frame_queue_.empty() || target_generation_ != last_generation;
+				});
+
+				if (stop_sender_) {
+					break;
+				}
+
+				latest_generation = target_generation_;
+				if (latest_generation != last_generation) {
+					cur_address = streaming_address;
+					cur_port = streaming_port;
+					cur_reconnect_per_frame = reconnect_per_frame_;
+				}
+
+				if (!frame_queue_.empty()) {
+					job = frame_queue_.front();
+					frame_queue_.pop_front();
+					has_job = true;
+					queue_depth = frame_queue_.size();
+				}
+				overruns = dropped_overruns_;
+				dropped_overruns_ = 0;
+			}
+
+			if (overruns > 0) {
+				PLOGW << "Det " << id << " ring buffer overrun: dropped " << overruns
+					<< " frame(s) because network streaming fell behind acquisition!";
+			}
+
+			if (latest_generation != last_generation) {
+				last_generation = latest_generation;
+				close_streaming_socket();
+				if (!cur_address.empty() && !cur_port.empty() && !cur_reconnect_per_frame) {
+					ensure_connected(cur_address, cur_port);
+				}
+			}
+
+			if (!has_job) {
+				continue;
+			}
+
+			// Copy frame out of the XISL DMA ring buffer into private send_bufP before blocking network I/O,
+			// checking before and after to guarantee XISL has not lapped this slot or restarted acquisition.
+			auto is_lapped = [this, &job]() -> bool {
+				if (acq_generation_.load(std::memory_order_acquire) != job.acq_gen) {
+					return true;
+				}
+				int64_t latest_seq = frame_count_.load(std::memory_order_acquire);
+				return (latest_seq - job.frame_seq) >= static_cast<int64_t>(buff_frames - 1);
+			};
+
+			if (is_lapped()) {
+				PLOGW << "Det " << id << " skipping overwritten ring-buffer frame for train_id " << job.train_id;
+				continue;
+			}
+
+			const size_t image_bytes = static_cast<size_t>(BYTESPERFRAME(this));
+			const PixelT* src_ptr = acqbuffP + static_cast<size_t>(job.buf_ind) * PIXELSPERFRAME(this);
+			std::memcpy(send_bufP, src_ptr, image_bytes);
+
+			if (is_lapped()) {
+				PLOGW << "Det " << id << " ring buffer lapped during copy for train_id " << job.train_id << "; dropping torn frame";
+				continue;
+			}
+
+			PLOGI
+				<< "Det " << id
+				<< " frame: " << job.frame_seq
+				<< ", " << job.hw_frame_cnt
+				<< " slot: " << job.buf_ind
+				<< " exposure time: " << job.real_int_ms << ","
+				<< job.real_int_us << " ms"
+				<< " train id: " << job.train_id
+				<< " (queued: " << queue_depth << ")";
+
+			transmit_frame(job, reinterpret_cast<const char*>(send_bufP), cur_address, cur_port, cur_reconnect_per_frame);
+		}
+
+		close_streaming_socket();
+	}
+
+	void CALLBACK frame_callback(HACQDESC detector_handle)
+	{
+		// Capture train ID immediately upon frame arrival
+		int64_t train_id = static_cast<int64_t>(TrainUSB::get_current_train_id());
+
+		Detector* detector = nullptr;
+		Acquisition_GetAcqData(detector_handle, reinterpret_cast<void**>(&detector));
+		if (detector == nullptr) {
+			Acquisition_SetReady(detector_handle, TRUE);
+			return;
+		}
 
 		CHwHeaderInfo Info;
-		CHwHeaderInfoEx InfoEx; 
+		CHwHeaderInfoEx InfoEx;
+		std::memset(&Info, 0, sizeof(Info));
+		std::memset(&InfoEx, 0, sizeof(InfoEx));
 		Acquisition_GetLatestFrameHeader(detector_handle, &Info, &InfoEx);
 
-		DWORD dwActFrame, dwSecFrame;
-		Acquisition_GetActFrame(detector_handle, &dwActFrame, &dwSecFrame);
+		DWORD dwActFrame = 0, dwSecFrame = 0;
+		UINT act_ret = Acquisition_GetActFrame(detector_handle, &dwActFrame, &dwSecFrame);
 
+		uint16_t slot = detector->buff_ind;
+		if (detector->buff_frames > 0) {
+			if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
+				slot = static_cast<uint16_t>((dwSecFrame - 1) % detector->buff_frames);
+			}
+			else if (act_ret == HIS_ALL_OK && dwActFrame > 0) {
+				slot = static_cast<uint16_t>((dwActFrame - 1) % detector->buff_frames);
+			}
+			detector->buff_ind = static_cast<uint16_t>((slot + 1) % detector->buff_frames);
+		}
 
-		PLOGI
-			<< "Det " << detector->id
-			<< " frame: " << ++frame_count
-			<< ", " << InfoEx.wFrameCnt
-			<< " exposure time: " << InfoEx.wRealInttime_milliSec << ","
-			<< InfoEx.wRealInttime_microSec << " ms"
-			<< " train id: " << TrainUSB::get_current_train_id();
+		FrameJob job;
+		job.buf_ind = slot;
+		job.train_id = train_id;
+		job.frame_seq = detector->next_frame_seq();
+		job.acq_gen = detector->current_acq_gen();
+		job.hw_frame_cnt = InfoEx.wFrameCnt;
+		job.real_int_ms = InfoEx.wRealInttime_milliSec;
+		job.real_int_us = InfoEx.wRealInttime_microSec;
+		job.act_frame = dwActFrame;
+		job.sec_frame = dwSecFrame;
 
-		detector->send_image(true);
-
-		detector->increment_buffer_index();
+		detector->enqueue_frame(job);
 		Acquisition_SetReady(detector_handle, TRUE);
 	}
 
@@ -289,34 +570,30 @@ namespace varex {
 		XislLoggingLevels xislLogLvl = LEVEL_TRACE;
 		BOOL bPerformanceLogging = FALSE;
 
-		// enable loggin functionality
 		uiRet = Acquisition_EnableLogging(bEnableLoging);
 		if (uiRet != HIS_ALL_OK)
 		{
-			printf("Acquisition_EnableLogging Error nr.: %d", uiRet);
+			std::printf("Acquisition_EnableLogging Error nr.: %u\n", uiRet);
 		}
 
-		// define log outputfile and consolelogging
 		uiRet = Acquisition_SetLogOutput("log.txt", consoleOnOff);
 		if (uiRet != HIS_ALL_OK)
 		{
-			printf("Acquisition_SetLogOutput Error nr.: %d", uiRet);
+			std::printf("Acquisition_SetLogOutput Error nr.: %u\n", uiRet);
 		}
 
-		// set the desired log out level
 		uiRet = Acquisition_SetLogLevel(xislLogLvl);
 		if (uiRet != HIS_ALL_OK)
 		{
-			printf("Acquisition_SetLogLevel Error nr.: %d", uiRet);
+			std::printf("Acquisition_SetLogLevel Error nr.: %u\n", uiRet);
 		}
 
-		// log Performance which will report the time a function call needs
 		uiRet = Acquisition_TogglePerformanceLogging(bPerformanceLogging);
 		if (uiRet != HIS_ALL_OK)
 		{
-			printf("Acquisition_TogglePerformanceLogging Error nr.: %d", uiRet);
+			std::printf("Acquisition_TogglePerformanceLogging Error nr.: %u\n", uiRet);
 		}
-		return uiRet;
+		return static_cast<long>(uiRet);
 	}
-	
+
 }

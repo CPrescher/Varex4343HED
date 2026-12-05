@@ -1,18 +1,19 @@
 #pragma once
 
-#include <WinSock2.h>
-#include <vector>
-#include <string>
+#include "server.h"
 #include "varex.h"
+#include <memory>
+#include <string>
+#include <vector>
 
-void handle_connection(SOCKET s, std::vector<varex::Detector>* p_detectors);
+using DetectorList = std::vector<std::unique_ptr<varex::Detector>>;
 
-void handle_command(SOCKET s, std::vector<varex::Detector>* p_detectors, const std::string& command);
+void handle_connection(SOCKET s, DetectorList* p_detectors);
+
+void handle_command(SOCKET s, DetectorList* p_detectors, const std::string& command);
 void set_param(SOCKET s, varex::Detector& detector, const std::vector<std::string>& command_parts);
 void get_param(SOCKET s, varex::Detector& detector, const std::vector<std::string>& command_parts);
 
-
-std::string read_command(const char* recv_buffer);
 std::vector<std::string> split_command(const std::string& command);
 std::vector<std::string> split(const std::string& str, char delimiter);
 

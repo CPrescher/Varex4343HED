@@ -1,36 +1,135 @@
 #include <iostream>
+#include <memory>
+#include <stdexcept>
 #include <string>
-#include <vector>
 #include <thread>
-#include <plog/Log.h> // logging library
+#include <vector>
+#include <plog/Log.h>
 #include <plog/Appenders/ConsoleAppender.h>
 #include "server.h"
 #include "handle.h"
 #include "varex.h"
 #include "train_info.h"
 
-int main() {
-	// initalize logging
-	static plog::RollingFileAppender<plog::TxtFormatter> fileAppender("varex.log", 10000000, 5); // Create the 1st appender to file.
-	static plog::ConsoleAppender<plog::TxtFormatter> consoleAppender; // Create the 2nd appender to console.
-	plog::init(plog::info, &fileAppender).addAppender(&consoleAppender); // Initialize the logger with the both appenders.
+namespace {
+	void print_usage(const char* prog) {
+		std::cout
+			<< "Usage: " << prog << " [options]\n"
+			<< "Options:\n"
+			<< "  --port <port>           Control server TCP port (default: 3490)\n"
+			<< "  --com <COMx>            Train ID serial port (default: COM3)\n"
+			<< "  --reconnect-per-frame   Close and reconnect streaming TCP socket on every frame\n"
+			<< "                          (default: persistent TCP connection, reconnect only on error)\n"
+			<< "  --log-level <level>     Log level: debug, info, warn (default: info)\n"
+			<< "  -h, --help              Show this help message\n";
+	}
+}
 
-	// main receiving loop
-	try {
-		TrainUSB::start_update_train_info_thread();
-		std::vector<varex::Detector> detectors = varex::get_detectors();
-		//varex::enable_logging();
-		start_WSA();
-		SOCKET entry_socket = start_server("0.0.0.0", "3490");
+int main(int argc, char* argv[]) {
+	std::string control_port = "3490";
+	std::string com_port = "COM3";
+	bool reconnect_per_frame = false;
+	plog::Severity log_level = plog::info;
 
-		while (true) 
-		{
-			SOCKET client_socket = accept_client(entry_socket);
-			std::thread t(handle_connection, client_socket, &detectors);
-			t.detach();
+	for (int i = 1; i < argc; ++i) {
+		std::string arg = argv[i];
+		if (arg == "-h" || arg == "--help") {
+			print_usage(argv[0]);
+			return 0;
+		}
+		else if (arg == "--reconnect-per-frame") {
+			reconnect_per_frame = true;
+		}
+		else if (arg == "--port") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --port" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
+			control_port = argv[++i];
+		}
+		else if (arg == "--com") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --com" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
+			com_port = argv[++i];
+		}
+		else if (arg == "--log-level") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --log-level" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
+			std::string lvl = argv[++i];
+			if (lvl == "debug") {
+				log_level = plog::debug;
+			}
+			else if (lvl == "info") {
+				log_level = plog::info;
+			}
+			else if (lvl == "warn" || lvl == "warning") {
+				log_level = plog::warning;
+			}
+			else {
+				std::cerr << "Unknown log level: " << lvl << std::endl;
+				return 1;
+			}
+		}
+		else {
+			std::cerr << "Unknown argument: " << arg << std::endl;
+			print_usage(argv[0]);
+			return 1;
 		}
 	}
-	catch (varex::VarexException& ex) {
-		std::cout << "### Exception occured! Error: " << ex.what() << std::endl;
+
+	// Initialize logging
+	static plog::RollingFileAppender<plog::TxtFormatter> fileAppender("varex.log", 10000000, 5);
+	static plog::ConsoleAppender<plog::TxtFormatter> consoleAppender;
+	plog::init(log_level, &fileAppender).addAppender(&consoleAppender);
+
+	PLOGI << "Starting Varex4343HED server (port=" << control_port
+		<< ", com=" << com_port
+		<< ", streaming=" << (reconnect_per_frame ? "reconnect-per-frame" : "persistent") << ")";
+
+	try {
+		if (start_WSA() != 0) {
+			throw std::runtime_error("WSAStartup failed");
+		}
+
+		std::wstring com_port_w(com_port.begin(), com_port.end());
+		TrainUSB::start_update_train_info_thread(com_port_w);
+
+		DetectorList detectors = varex::get_detectors(reconnect_per_frame);
+		// varex::enable_logging();
+
+		SOCKET entry_socket = start_server("0.0.0.0", control_port.c_str());
+		PLOGI << "Control server listening on 0.0.0.0:" << control_port;
+
+		while (true) {
+			SOCKET client_socket = INVALID_SOCKET;
+			try {
+				client_socket = accept_client(entry_socket);
+				std::thread t(handle_connection, client_socket, &detectors);
+				t.detach();
+			}
+			catch (const std::exception& ex) {
+				if (client_socket != INVALID_SOCKET) {
+					closesocket(client_socket);
+				}
+				PLOGW << "Accept/thread error: " << ex.what();
+				Sleep(100);
+			}
+		}
 	}
+	catch (const std::exception& ex) {
+		PLOGE << "Fatal exception: " << ex.what();
+		std::cerr << "### Fatal exception occurred! Error: " << ex.what() << std::endl;
+		TrainUSB::stop_update_train_info_thread();
+		return 1;
+	}
+
+	TrainUSB::stop_update_train_info_thread();
+	return 0;
 }

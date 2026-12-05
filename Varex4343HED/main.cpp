@@ -18,6 +18,8 @@ namespace {
 			<< "Options:\n"
 			<< "  --port <port>           Control server TCP port (default: 3490)\n"
 			<< "  --com <COMx>            Train ID serial port (default: COM3)\n"
+			<< "  --target <ip:port>      Optional initial streaming target for detector 0\n"
+			<< "                          (useful if Karabo is already running and not restarted)\n"
 			<< "  --reconnect-per-frame   Close and reconnect streaming TCP socket on every frame\n"
 			<< "                          (default: persistent TCP connection, reconnect only on error)\n"
 			<< "  --log-level <level>     Log level: debug, info, warn (default: info)\n"
@@ -28,6 +30,8 @@ namespace {
 int main(int argc, char* argv[]) {
 	std::string control_port = "3490";
 	std::string com_port = "COM3";
+	std::string initial_target_ip;
+	std::string initial_target_port;
 	bool reconnect_per_frame = false;
 	plog::Severity log_level = plog::info;
 
@@ -55,6 +59,21 @@ int main(int argc, char* argv[]) {
 				return 1;
 			}
 			com_port = argv[++i];
+		}
+		else if (arg == "--target") {
+			if (i + 1 >= argc) {
+				std::cerr << "Missing value for --target" << std::endl;
+				print_usage(argv[0]);
+				return 1;
+			}
+			std::string target = argv[++i];
+			size_t colon = target.rfind(':');
+			if (colon == std::string::npos || colon == 0 || colon + 1 >= target.size()) {
+				std::cerr << "Invalid --target format (expected ip:port): " << target << std::endl;
+				return 1;
+			}
+			initial_target_ip = target.substr(0, colon);
+			initial_target_port = target.substr(colon + 1);
 		}
 		else if (arg == "--log-level") {
 			if (i + 1 >= argc) {
@@ -103,6 +122,10 @@ int main(int argc, char* argv[]) {
 
 		DetectorList detectors = varex::get_detectors(reconnect_per_frame);
 		// varex::enable_logging();
+
+		if (!initial_target_ip.empty() && !detectors.empty()) {
+			detectors[0]->set_streaming_target(initial_target_ip, initial_target_port);
+		}
 
 		SOCKET entry_socket = start_server("0.0.0.0", control_port.c_str());
 		PLOGI << "Control server listening on 0.0.0.0:" << control_port;

@@ -21,7 +21,7 @@ namespace varex {
 			detector->set_reconnect_per_frame(reconnect_per_frame);
 			get_next_varex(&desc_pos, static_cast<int>(i), *detector);
 			detector->start_sender_thread();
-			detector->enable_internal_trigger();
+			detector->enable_external_trigger();
 			detector->set_exposure_time(100);
 			detector->start_acquisition();
 			detectors.push_back(std::move(detector));
@@ -121,7 +121,8 @@ namespace varex {
 		  dropped_overruns_(0),
 		  stop_sender_(false),
 		  frame_count_(0),
-		  acq_generation_(0)
+		  acq_generation_(0),
+		  prev_train_id_(0)
 	{
 	}
 
@@ -239,6 +240,18 @@ namespace varex {
 			acq_generation_.fetch_add(1, std::memory_order_release);
 		}
 		buff_ind = 0;
+		// Sync prev_train_id_ to the next train tick (bounded wait so offline COM port won't hang)
+		int64_t start_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
+		int64_t synced_tid = start_tid;
+		for (int waited_ms = 0; waited_ms < 250; ++waited_ms) {
+			synced_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
+			if (synced_tid > 0 && synced_tid != start_tid) {
+				break;
+			}
+			Sleep(1);
+		}
+		prev_train_id_ = synced_tid;
+
 		Acquisition_ResetFrameCnt(handle);
 		if (Acquisition_Acquire_Image(handle, buff_frames, 0, HIS_SEQ_CONTINUOUS, NULL, NULL, NULL) == HIS_ALL_OK) {
 			PLOGI << "Start acquisition for Varex " << id;
@@ -314,6 +327,38 @@ namespace varex {
 
 	uint64_t Detector::current_acq_gen() const {
 		return acq_generation_.load(std::memory_order_acquire);
+	}
+
+	int64_t Detector::resolve_frame_train_id(int64_t current_train_id) {
+		// At 10 Hz external trigger with 100 ms exposure, the frame delivered in
+		// frame_callback was exposed on the previous train (current_train_id - 1).
+		// Using prev_train_id_ preserves exact beamline alignment while handling
+		// serial-arrival jitter and automatic resync after any dropped frames.
+		if (current_train_id <= 0) {
+			prev_train_id_ = 0;
+			return 0;
+		}
+		int64_t frame_tid = 0;
+		if (prev_train_id_ <= 0) {
+			frame_tid = current_train_id - 1;
+			prev_train_id_ = current_train_id;
+		}
+		else if (current_train_id == prev_train_id_ + 1) {
+			// Steady 10 Hz: normal 1-train advance
+			frame_tid = prev_train_id_;
+			prev_train_id_ = current_train_id;
+		}
+		else if (current_train_id == prev_train_id_) {
+			// Callback arrived slightly before the next serial train tick
+			frame_tid = prev_train_id_;
+			prev_train_id_ = prev_train_id_ + 1;
+		}
+		else {
+			// Gap (dropped frames) or train counter jump: resync to current - 1
+			frame_tid = current_train_id - 1;
+			prev_train_id_ = current_train_id;
+		}
+		return frame_tid;
 	}
 
 	void Detector::enqueue_frame(const FrameJob& job) {
@@ -499,15 +544,32 @@ namespace varex {
 				continue;
 			}
 
-			PLOGI
-				<< "Det " << id
-				<< " frame: " << job.frame_seq
-				<< ", " << job.hw_frame_cnt
-				<< " slot: " << job.buf_ind
-				<< " exposure time: " << job.real_int_ms << ","
-				<< job.real_int_us << " ms"
-				<< " train id: " << job.train_id
-				<< " (queued: " << queue_depth << ")";
+			if (job.train_id % 10 == 0) {
+				PLOGI
+					<< "Det " << id
+					<< " frame: " << job.frame_seq
+					<< ", " << job.hw_frame_cnt
+					<< " dwActFrame: " << job.act_frame
+					<< " dwSecFrame: " << job.sec_frame
+					<< " slot: " << job.buf_ind
+					<< " exposure time: " << job.real_int_ms << ","
+					<< job.real_int_us << " ms"
+					<< " train id: " << job.train_id
+					<< " (queued: " << queue_depth << ")";
+			}
+			else {
+				PLOGD
+					<< "Det " << id
+					<< " frame: " << job.frame_seq
+					<< ", " << job.hw_frame_cnt
+					<< " dwActFrame: " << job.act_frame
+					<< " dwSecFrame: " << job.sec_frame
+					<< " slot: " << job.buf_ind
+					<< " exposure time: " << job.real_int_ms << ","
+					<< job.real_int_us << " ms"
+					<< " train id: " << job.train_id
+					<< " (queued: " << queue_depth << ")";
+			}
 
 			transmit_frame(job, reinterpret_cast<const char*>(send_bufP), cur_address, cur_port, cur_reconnect_per_frame);
 		}
@@ -518,7 +580,7 @@ namespace varex {
 	void CALLBACK frame_callback(HACQDESC detector_handle)
 	{
 		// Capture train ID immediately upon frame arrival
-		int64_t train_id = static_cast<int64_t>(TrainUSB::get_current_train_id());
+		int64_t current_train_id = static_cast<int64_t>(TrainUSB::get_current_train_id());
 
 		Detector* detector = nullptr;
 		Acquisition_GetAcqData(detector_handle, reinterpret_cast<void**>(&detector));
@@ -526,6 +588,8 @@ namespace varex {
 			Acquisition_SetReady(detector_handle, TRUE);
 			return;
 		}
+
+		int64_t train_id = detector->resolve_frame_train_id(current_train_id);
 
 		CHwHeaderInfo Info;
 		CHwHeaderInfoEx InfoEx;
@@ -536,13 +600,15 @@ namespace varex {
 		DWORD dwActFrame = 0, dwSecFrame = 0;
 		UINT act_ret = Acquisition_GetActFrame(detector_handle, &dwActFrame, &dwSecFrame);
 
+		// In XISL HIS_SEQ_CONTINUOUS mode, dwActFrame is the 1-based ring-buffer slot (1..buff_frames)
+		// while dwSecFrame is the monotonic total frame count.
 		uint16_t slot = detector->buff_ind;
 		if (detector->buff_frames > 0) {
-			if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
-				slot = static_cast<uint16_t>((dwSecFrame - 1) % detector->buff_frames);
-			}
-			else if (act_ret == HIS_ALL_OK && dwActFrame > 0) {
+			if (act_ret == HIS_ALL_OK && dwActFrame > 0) {
 				slot = static_cast<uint16_t>((dwActFrame - 1) % detector->buff_frames);
+			}
+			else if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
+				slot = static_cast<uint16_t>((dwSecFrame - 1) % detector->buff_frames);
 			}
 			detector->buff_ind = static_cast<uint16_t>((slot + 1) % detector->buff_frames);
 		}

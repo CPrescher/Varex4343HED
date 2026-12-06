@@ -94,6 +94,7 @@ namespace varex {
 		int64_t next_frame_seq();
 		uint64_t current_acq_gen() const;
 		int64_t resolve_frame_train_id(int64_t current_train_id);
+		uint16_t resolve_buffer_slot(UINT act_ret, DWORD dwSecFrame);
 
 	private:
 		void sender_loop();
@@ -123,6 +124,7 @@ namespace varex {
 
 		std::atomic<int64_t> frame_count_;
 		std::atomic<uint64_t> acq_generation_;
+		std::atomic<DWORD> last_sec_frame_;
 		int64_t last_frame_train_id_; // guarded by queue_mutex_
 	};
 

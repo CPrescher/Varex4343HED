@@ -122,6 +122,7 @@ namespace varex {
 		  stop_sender_(false),
 		  frame_count_(0),
 		  acq_generation_(0),
+		  last_sec_frame_(0),
 		  last_frame_train_id_(0)
 	{
 	}
@@ -240,6 +241,7 @@ namespace varex {
 			acq_generation_.fetch_add(1, std::memory_order_release);
 		}
 		buff_ind.store(0, std::memory_order_release);
+		last_sec_frame_.store(0, std::memory_order_release);
 		// Sync baseline to the next train tick (bounded wait so offline COM port won't hang).
 		// Only advance last_frame_train_id_ forward so a rapid stop/start can never duplicate a train ID.
 		int64_t start_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
@@ -336,6 +338,26 @@ namespace varex {
 
 	uint64_t Detector::current_acq_gen() const {
 		return acq_generation_.load(std::memory_order_acquire);
+	}
+
+	uint16_t Detector::resolve_buffer_slot(UINT act_ret, DWORD dwSecFrame) {
+		// In XISL HIS_SEQ_CONTINUOUS mode, Acquisition_GetActFrame returns:
+		//   1st param (dwActAcqFrame): internal 2-frame hardware acquisition ping-pong (1..2)
+		//   2nd param (dwActSecBuffFrame): 1-based destination buffer slot in acqbuffP (1..buff_frames)
+		// Never index acqbuffP with dwActAcqFrame, or only slots 0 and 1 are ever read!
+		// Fall back to sequential buff_ind if dwSecFrame is 0 or stuck constant.
+		if (buff_frames == 0) {
+			return 0;
+		}
+		uint16_t slot = buff_ind.load(std::memory_order_acquire);
+		if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
+			DWORD prev_sec = last_sec_frame_.exchange(dwSecFrame, std::memory_order_acq_rel);
+			if (dwSecFrame != prev_sec || buff_frames == 1) {
+				slot = static_cast<uint16_t>((dwSecFrame - 1) % buff_frames);
+			}
+		}
+		buff_ind.store(static_cast<uint16_t>((slot + 1) % buff_frames), std::memory_order_release);
+		return slot;
 	}
 
 	int64_t Detector::resolve_frame_train_id(int64_t current_train_id) {
@@ -548,7 +570,7 @@ namespace varex {
 				continue;
 			}
 
-			if (job.train_id % 10 == 0) {
+			if (job.frame_seq <= 5 || job.train_id % 10 == 0) {
 				PLOGI
 					<< "Det " << id
 					<< " frame: " << job.frame_seq
@@ -604,18 +626,7 @@ namespace varex {
 		DWORD dwActFrame = 0, dwSecFrame = 0;
 		UINT act_ret = Acquisition_GetActFrame(detector_handle, &dwActFrame, &dwSecFrame);
 
-		// In XISL HIS_SEQ_CONTINUOUS mode, dwActFrame is the 1-based ring-buffer slot (1..buff_frames)
-		// while dwSecFrame is the monotonic total frame count.
-		uint16_t slot = detector->buff_ind.load(std::memory_order_acquire);
-		if (detector->buff_frames > 0) {
-			if (act_ret == HIS_ALL_OK && dwActFrame > 0) {
-				slot = static_cast<uint16_t>((dwActFrame - 1) % detector->buff_frames);
-			}
-			else if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
-				slot = static_cast<uint16_t>((dwSecFrame - 1) % detector->buff_frames);
-			}
-			detector->buff_ind.store(static_cast<uint16_t>((slot + 1) % detector->buff_frames), std::memory_order_release);
-		}
+		uint16_t slot = detector->resolve_buffer_slot(act_ret, dwSecFrame);
 
 		FrameJob job;
 		job.buf_ind = slot;

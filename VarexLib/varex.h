@@ -125,6 +125,7 @@ namespace varex {
 		std::atomic<int64_t> frame_count_;
 		std::atomic<uint64_t> acq_generation_;
 		std::atomic<DWORD> last_sec_frame_;
+		std::atomic<bool> sec_frame_unreliable_;
 		int64_t last_frame_train_id_; // guarded by queue_mutex_
 	};
 

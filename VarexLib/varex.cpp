@@ -1,9 +1,31 @@
 #include "varex.h"
 #include "train_info.h"
 #include <plog/Log.h>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <ios>
 #include <malloc.h>
+
+namespace {
+	// Fast strided 64-bit FNV-1a hash over a frame buffer (~32k samples on 2880x2880, <20 us).
+	// Used in sender_loop() to detect stale/duplicate ring-buffer reads at runtime.
+	uint64_t fast_frame_hash(const varex::PixelT* pixels, uint64_t total_pixels) {
+		uint64_t h = 14695981039346656037ULL;
+		if (pixels == nullptr || total_pixels == 0) {
+			return h;
+		}
+		constexpr uint64_t kStride = 257; // prime stride hits all rows & columns
+		for (uint64_t i = 0; i < total_pixels; i += kStride) {
+			uint16_t v = pixels[i];
+			h ^= static_cast<uint64_t>(v & 0xFFU);
+			h *= 1099511628211ULL;
+			h ^= static_cast<uint64_t>((v >> 8) & 0xFFU);
+			h *= 1099511628211ULL;
+		}
+		return h;
+	}
+}
 
 namespace varex {
 
@@ -123,6 +145,7 @@ namespace varex {
 		  frame_count_(0),
 		  acq_generation_(0),
 		  last_sec_frame_(0),
+		  sec_frame_unreliable_(false),
 		  last_frame_train_id_(0)
 	{
 	}
@@ -242,6 +265,7 @@ namespace varex {
 		}
 		buff_ind.store(0, std::memory_order_release);
 		last_sec_frame_.store(0, std::memory_order_release);
+		sec_frame_unreliable_.store(false, std::memory_order_release);
 		// Sync baseline to the next train tick (bounded wait so offline COM port won't hang).
 		// Only advance last_frame_train_id_ forward so a rapid stop/start can never duplicate a train ID.
 		int64_t start_tid = static_cast<int64_t>(TrainUSB::get_current_train_id());
@@ -345,15 +369,28 @@ namespace varex {
 		//   1st param (dwActAcqFrame): internal 2-frame hardware acquisition ping-pong (1..2)
 		//   2nd param (dwActSecBuffFrame): 1-based destination buffer slot in acqbuffP (1..buff_frames)
 		// Never index acqbuffP with dwActAcqFrame, or only slots 0 and 1 are ever read!
-		// Fall back to sequential buff_ind if dwSecFrame is 0 or stuck constant.
+		// Self-check: a valid ring-buffer index must advance monotonically or wrap near buff_frames -> 1.
+		// If dwSecFrame is 0, stuck constant, or wraps prematurely (e.g. 2->1 on a 50-slot buffer),
+		// latch fallback to sequential buff_ind (0..buff_frames-1).
 		if (buff_frames == 0) {
 			return 0;
 		}
 		uint16_t slot = buff_ind.load(std::memory_order_acquire);
-		if (act_ret == HIS_ALL_OK && dwSecFrame > 0) {
+		if (act_ret == HIS_ALL_OK && dwSecFrame > 0 && !sec_frame_unreliable_.load(std::memory_order_acquire)) {
 			DWORD prev_sec = last_sec_frame_.exchange(dwSecFrame, std::memory_order_acq_rel);
-			if (dwSecFrame != prev_sec || buff_frames == 1) {
+			const DWORD wrap_margin = (buff_frames > 8) ? 4U : 1U;
+			const bool valid_advance = (prev_sec == 0)
+				|| (dwSecFrame > prev_sec)
+				|| (buff_frames == 1)
+				|| (prev_sec + wrap_margin >= buff_frames && dwSecFrame <= wrap_margin);
+			if (valid_advance) {
 				slot = static_cast<uint16_t>((dwSecFrame - 1) % buff_frames);
+			}
+			else {
+				sec_frame_unreliable_.store(true, std::memory_order_release);
+				PLOGW << "Det " << id << " dwSecFrame did not advance across ring buffer ("
+					<< prev_sec << " -> " << dwSecFrame << " with buff_frames=" << buff_frames
+					<< "); falling back to sequential buff_ind=" << slot;
 			}
 		}
 		buff_ind.store(static_cast<uint16_t>((slot + 1) % buff_frames), std::memory_order_release);
@@ -484,9 +521,18 @@ namespace varex {
 
 	void Detector::sender_loop() {
 		uint64_t last_generation = 0;
+		uint64_t last_acq_gen = 0;
 		std::string cur_address;
 		std::string cur_port;
 		bool cur_reconnect_per_frame = false;
+
+		// Runtime frame-uniqueness self-check (catches stale/ping-pong buffer reads immediately)
+		std::array<uint64_t, 4> recent_hashes = { 0, 0, 0, 0 };
+		size_t recent_hash_count = 0;
+		size_t recent_hash_pos = 0;
+		uint64_t unique_streak = 0;
+		uint64_t duplicate_frames = 0;
+		bool uniqueness_confirmed = false;
 
 		while (true) {
 			FrameJob job;
@@ -561,6 +607,53 @@ namespace varex {
 			if (is_lapped()) {
 				PLOGW << "Det " << id << " ring buffer lapped during copy for train_id " << job.train_id << "; dropping torn frame";
 				continue;
+			}
+
+			// Verify copied pixel data is genuinely a fresh frame (not a repeated/stale ring slot).
+			if (job.acq_gen != last_acq_gen) {
+				last_acq_gen = job.acq_gen;
+				recent_hashes.fill(0);
+				recent_hash_count = 0;
+				recent_hash_pos = 0;
+				unique_streak = 0;
+				duplicate_frames = 0;
+				uniqueness_confirmed = false;
+			}
+			const uint64_t frame_hash = fast_frame_hash(send_bufP, PIXELSPERFRAME(this));
+			bool is_duplicate = false;
+			for (size_t hi = 0; hi < recent_hash_count; ++hi) {
+				if (recent_hashes[hi] == frame_hash) {
+					is_duplicate = true;
+					break;
+				}
+			}
+			recent_hashes[recent_hash_pos] = frame_hash;
+			recent_hash_pos = (recent_hash_pos + 1) % recent_hashes.size();
+			if (recent_hash_count < recent_hashes.size()) {
+				++recent_hash_count;
+			}
+			if (is_duplicate) {
+				++duplicate_frames;
+				unique_streak = 0;
+				if (duplicate_frames <= 5 || duplicate_frames % 50 == 0) {
+					PLOGE << "Det " << id << " STALE/DUPLICATE PIXEL FRAME detected! (count=" << duplicate_frames
+						<< ", frame=" << job.frame_seq
+						<< ", train_id=" << job.train_id
+						<< ", slot=" << job.buf_ind
+						<< ", dwActFrame=" << job.act_frame
+						<< ", dwSecFrame=" << job.sec_frame
+						<< ", hash=0x" << std::hex << frame_hash << std::dec << ")";
+				}
+			}
+			else {
+				++unique_streak;
+				if (!uniqueness_confirmed && unique_streak >= 10) {
+					uniqueness_confirmed = true;
+					PLOGI << "Det " << id << " frame-uniqueness self-check PASSED (10/10 unique frames, "
+						<< "last slot=" << job.buf_ind
+						<< ", dwActFrame=" << job.act_frame
+						<< ", dwSecFrame=" << job.sec_frame << ")";
+				}
 			}
 
 			if (job.train_id <= 0) {

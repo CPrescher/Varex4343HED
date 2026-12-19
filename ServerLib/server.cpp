@@ -79,92 +79,116 @@ SOCKET start_server(const char* address, const char* port)
 	return start_listening(servinfo);
 }
 
-SOCKET connect_to_server(const char* address, const char* port)
+SOCKET connect_to_server(const char* address, const char* port, StreamDeadline deadline)
 // Creates a socket connected to a server with given address and port.
 {
 	addrinfo* server_info = nullptr;
 	get_addressinfo(address, port, server_info);
 	AddrInfoGuard guard(server_info);
-	return create_client_socket(server_info);
+	return create_client_socket(server_info, deadline);
 }
 
-SOCKET create_client_socket(addrinfo* server_info)
+// One monotonic budget across addresses, partial writes, header, pixels and retry.
+static bool wait_writable(SOCKET s, StreamDeadline deadline)
+{
+	const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+		deadline - StreamClock::now()).count();
+	if (us <= 0) {
+		WSASetLastError(WSAETIMEDOUT);
+		return false;
+	}
+	timeval tv;
+	tv.tv_sec = static_cast<long>(us / 1000000);
+	tv.tv_usec = static_cast<long>(us % 1000000);
+	fd_set writes, errors;
+	FD_ZERO(&writes);
+	FD_ZERO(&errors);
+	FD_SET(s, &writes);
+	FD_SET(s, &errors);
+	const int result = select(0, nullptr, &writes, &errors, &tv);
+	if (result == SOCKET_ERROR) return false;
+	if (result == 0) {
+		WSASetLastError(WSAETIMEDOUT);
+		return false;
+	}
+	int error = 0;
+	int len = sizeof(error);
+	if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&error), &len) != 0)
+		return false;
+	if (error || FD_ISSET(s, &errors) || !FD_ISSET(s, &writes)) {
+		WSASetLastError(error ? error : WSAECONNABORTED);
+		return false;
+	}
+	return true;
+}
+
+bool send_stream_until(SOCKET s, const char* data, size_t length, StreamDeadline deadline)
+{
+	const size_t max_chunk = 8 * 1024 * 1024;
+	while (length) {
+		if (StreamClock::now() >= deadline) {
+			WSASetLastError(WSAETIMEDOUT);
+			return false;
+		}
+		const int n = send(s, data, static_cast<int>(length < max_chunk ? length : max_chunk), 0);
+		if (n == SOCKET_ERROR) {
+			if (WSAGetLastError() != WSAEWOULDBLOCK || !wait_writable(s, deadline))
+				return false;
+			continue;
+		}
+		if (n == 0) {
+			WSASetLastError(WSAECONNRESET);
+			return false;
+		}
+		data += n;
+		length -= n;
+	}
+	return true;
+}
+
+SOCKET create_client_socket(addrinfo* server_info, StreamDeadline deadline)
 {
 	int last_err = 0;
 	for (addrinfo* p = server_info; p != nullptr; p = p->ai_next) {
+		if (StreamClock::now() >= deadline) {
+			last_err = WSAETIMEDOUT;
+			break;
+		}
 		SOCKET s = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
 		if (s == INVALID_SOCKET) {
 			last_err = WSAGetLastError();
 			continue;
 		}
 
-		BOOL nodelay = TRUE;
-		setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-
-		BOOL keepalive = TRUE;
-		setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
-
-		int sndbuf = 2880 * 2880 * 2 + 1024; // ~16.6 MB: holds one full Varex frame in the OS send buffer
-		setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndbuf), sizeof(sndbuf));
-
-		DWORD send_timeout_ms = 5000;
-		setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&send_timeout_ms), sizeof(send_timeout_ms));
-
-		// Use non-blocking connect with a 3-second timeout so an unreachable target doesn't stall for ~21s
+		BOOL enable = TRUE;
+		int sndbuf = 2880 * 2880 * 2 + 1024;
+		auto set_option = [s](int level, int option, int value) {
+			if (setsockopt(s, level, option, reinterpret_cast<const char*>(&value), sizeof(value)) != 0) {
+				const int err = WSAGetLastError();
+				PLOGW << "Streaming socket option " << option << " failed, WSA=" << err;
+			}
+		};
+		set_option(IPPROTO_TCP, TCP_NODELAY, enable);
+		set_option(SOL_SOCKET, SO_KEEPALIVE, enable);
+		set_option(SOL_SOCKET, SO_SNDBUF, sndbuf);
 		u_long nonblocking = 1;
-		ioctlsocket(s, FIONBIO, &nonblocking);
-
-		int ret = connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen));
-		bool connected = (ret == 0);
-		if (!connected) {
-			int err = WSAGetLastError();
-			if (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS) {
-				fd_set writefds;
-				fd_set exceptfds;
-				FD_ZERO(&writefds);
-				FD_ZERO(&exceptfds);
-				FD_SET(s, &writefds);
-				FD_SET(s, &exceptfds);
-				timeval tv;
-				tv.tv_sec = 3;
-				tv.tv_usec = 0;
-
-				int sel = select(0, nullptr, &writefds, &exceptfds, &tv);
-				if (sel > 0) {
-					int so_error = 0;
-					socklen_t so_len = sizeof(so_error);
-					if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&so_error), &so_len) == 0) {
-						if (FD_ISSET(s, &writefds) && !FD_ISSET(s, &exceptfds) && so_error == 0) {
-							connected = true;
-						}
-						else {
-							last_err = so_error;
-						}
-					}
-					else {
-						last_err = WSAGetLastError();
-					}
-				}
-				else if (sel == 0) {
-					last_err = WSAETIMEDOUT;
-				}
-				else {
-					last_err = WSAGetLastError();
-				}
-			}
-			else {
-				last_err = err;
-			}
-		}
-
-		if (!connected) {
+		if (ioctlsocket(s, FIONBIO, &nonblocking) != 0) {
+			last_err = WSAGetLastError();
 			closesocket(s);
 			continue;
 		}
-
-		// Switch back to blocking mode for send_all() (bounded by SO_SNDTIMEO)
-		u_long blocking = 0;
-		ioctlsocket(s, FIONBIO, &blocking);
+		if (connect(s, p->ai_addr, static_cast<int>(p->ai_addrlen)) != 0) {
+			last_err = WSAGetLastError();
+			if (last_err != WSAEWOULDBLOCK && last_err != WSAEINPROGRESS) {
+				closesocket(s);
+				continue;
+			}
+			if (!wait_writable(s, deadline)) {
+				last_err = WSAGetLastError();
+				closesocket(s);
+				continue;
+			}
+		}
 		return s;
 	}
 

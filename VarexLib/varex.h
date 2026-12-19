@@ -2,10 +2,10 @@
 
 #include "server.h"
 #include "Acq.h"
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -42,6 +42,7 @@ namespace varex {
 		int64_t train_id;
 		int64_t frame_seq;
 		uint64_t acq_gen;
+		uint64_t target_gen;
 		uint16_t hw_frame_cnt;
 		uint16_t real_int_ms;
 		uint16_t real_int_us;
@@ -77,15 +78,14 @@ namespace varex {
 		TriggerMode get_trigger_mode();
 		void start_acquisition();
 		void stop_acquisition();
+		void restart_acquisition();
+		void log_health();
 		void increment_buffer_index();
 
 		void set_streaming_target(const std::string& ip, const std::string& port);
 		void set_reconnect_per_frame(bool enable);
 		void start_sender_thread();
 		void stop_sender_thread();
-
-		// Called from XISL frame_callback (must return quickly without blocking I/O)
-		void enqueue_frame(const FrameJob& job);
 
 		AcquisitionState get_status();
 		uint32_t get_exposure_time();
@@ -97,8 +97,14 @@ namespace varex {
 		uint16_t resolve_buffer_slot(UINT act_ret, DWORD dwSecFrame);
 
 	private:
+		friend void CALLBACK frame_callback(HACQDESC detector_handle);
+		int64_t resolve_frame_train_id_locked(int64_t current_train_id);
+		void enqueue_frame(FrameJob job, int64_t raw_tid, int64_t arrival_ms, UINT slot_result);
+		void start_locked();
+		bool stop_locked();
+		void discard_queue_locked();
 		void sender_loop();
-		bool ensure_connected(const std::string& address, const std::string& port);
+		bool ensure_connected(const std::string& address, const std::string& port, StreamDeadline deadline);
 		void close_streaming_socket();
 		bool transmit_frame(const FrameJob& job, const char* pixel_ptr, const std::string& address, const std::string& port, bool reconnect_each_frame);
 
@@ -116,13 +122,22 @@ namespace varex {
 		std::string streaming_address;
 		std::string streaming_port;
 		bool reconnect_per_frame_;
-		uint64_t target_generation_;
-		std::deque<FrameJob> frame_queue_;
+		bool reconnect_requested_ = false;
+		std::atomic<uint64_t> target_generation_;
+		// All job storage is allocated at startup. No allocator in the callback.
+		std::array<FrameJob, BUFFERSPERDET> frame_queue_{};
+		size_t head_ = 0, queued_ = 0;
+		std::array<int64_t, BUFFERSPERDET> slot_sequence_{};
 		uint64_t dropped_overruns_;
+		uint64_t discarded_ = 0;
 		bool stop_sender_;
 		std::thread sender_thread_;
 
 		std::atomic<int64_t> frame_count_;
+		std::atomic<int64_t> started_ms_{0}, callback_ms_{0}, sent_ms_{0};
+		std::atomic<uint64_t> sent_{0}, failed_{0}, connections_{0}, ready_errors_{0}, metadata_errors_{0};
+		std::atomic<UINT> last_ready_error_{0};
+		std::atomic<int64_t> last_raw_tid_{0}, last_assigned_tid_{0};
 		std::atomic<uint64_t> acq_generation_;
 		std::atomic<DWORD> last_sec_frame_;
 		std::atomic<bool> sec_frame_unreliable_;

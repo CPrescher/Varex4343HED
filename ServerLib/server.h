@@ -10,6 +10,7 @@
 #include <WinSock2.h>
 #include <WS2tcpip.h>
 #include <Windows.h>
+#include <chrono>
 #include <cstddef>
 #include <iostream>
 #include <string>
@@ -24,8 +25,12 @@ SOCKET start_listening(addrinfo* servinfo);
 SOCKET start_server(const char* address, const char* port);
 SOCKET accept_client(SOCKET server_socket);
 
-SOCKET connect_to_server(const char* address, const char* port);
-SOCKET create_client_socket(addrinfo* server_info);
+// Streaming sockets stay non-blocking. Control sockets still use send_all.
+using StreamClock = std::chrono::steady_clock;
+using StreamDeadline = StreamClock::time_point;
+SOCKET connect_to_server(const char* address, const char* port, StreamDeadline deadline);
+SOCKET create_client_socket(addrinfo* server_info, StreamDeadline deadline);
+bool send_stream_until(SOCKET s, const char* data, size_t length, StreamDeadline deadline);
 
 bool send_all(SOCKET s, const char* data, size_t length);
 bool is_socket_closed_by_peer(SOCKET s);

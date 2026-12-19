@@ -100,6 +100,9 @@ void handle_command(SOCKET s, DetectorList* p_detectors, const string& command) 
 	else if (verb == "stop_acquisition") {
 		detector.stop_acquisition();
 	}
+	else if (verb == "restart_acquisition") {
+		detector.restart_acquisition();
+	}
 	else {
 		PLOGW << "Unable to understand command: " << command;
 	}

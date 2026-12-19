@@ -1,3 +1,5 @@
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
@@ -13,6 +15,26 @@
 #include "train_info.h"
 
 namespace {
+	// Independent of callbacks, blocking control commands and stream senders.
+	class HealthMonitor {
+		std::atomic<bool> stop_{false};
+		std::thread worker_;
+	public:
+		explicit HealthMonitor(const DetectorList& detectors)
+			: worker_([this, &detectors] {
+				while (!stop_) {
+					std::this_thread::sleep_for(std::chrono::seconds(5));
+					for (const auto& detector : detectors)
+						detector->log_health();
+				}
+			}) {}
+
+		~HealthMonitor() {
+			stop_ = true;
+			worker_.join();
+		}
+	};
+
 	void print_usage(const char* prog) {
 		std::cout
 			<< "Usage: " << prog << " [options]\n"
@@ -107,7 +129,7 @@ int main(int argc, char* argv[]) {
 	static plog::ConsoleAppender<plog::TxtFormatter> consoleAppender;
 	plog::init(log_level, &fileAppender).addAppender(&consoleAppender);
 
-	PLOGI << "Starting Varex4343HED server (port=" << control_port
+	PLOGI << "Starting Varex4343HED server (build=2026-12-19-rc2, port=" << control_port
 		<< ", com=" << com_port
 		<< ", streaming=" << (reconnect_per_frame ? "reconnect-per-frame" : "persistent") << ")";
 
@@ -120,7 +142,7 @@ int main(int argc, char* argv[]) {
 		TrainUSB::start_update_train_info_thread(com_port_w);
 
 		DetectorList detectors = varex::get_detectors(reconnect_per_frame);
-		// varex::enable_logging();
+		HealthMonitor monitor(detectors);
 
 		for (size_t idx = 0; idx < initial_targets.size() && idx < detectors.size(); ++idx) {
 			detectors[idx]->set_streaming_target(initial_targets[idx].first, initial_targets[idx].second);
